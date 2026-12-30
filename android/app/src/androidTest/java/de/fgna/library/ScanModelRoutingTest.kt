@@ -18,6 +18,7 @@ class ScanModelRoutingTest {
         var defaultReady: Boolean = false,
         var imageError: String? = null,
         var dropCallback: Boolean = false,
+        var profiles: String = """[{"id":"lan-123","ready":true,"supportsImage":true,"type":"model"},{"id":"agent-1","ready":true,"supportsText":true,"type":"agent"}]""",
     ) {
         val calls = mutableListOf<List<String>>()
         var requestId = ""
@@ -31,6 +32,15 @@ class ScanModelRoutingTest {
                 "asBinder" -> binder
                 "getApiVersion" -> api
                 "getModelsJson" -> models
+                "getProviderProfilesJson" -> profiles
+                "generateAgentStreaming" -> {
+                    val params = requireNotNull(args)
+                    calls.add(listOf(method.name, params[1] as String))
+                    assertEquals("[]", params[3])
+                    assertNull(params[4])
+                    (params.last() as ILlmStreamCallback).onSuccess("agent answer", 0, 0, false, params[1] as String, "agent")
+                    null
+                }
                 "isModelReady" -> defaultReady
                 "generateStreaming", "generateStreamingWithImage" -> {
                     val params = requireNotNull(args)
@@ -121,5 +131,19 @@ class ScanModelRoutingTest {
             LocalBookInference.generateWithImage(fake.service, image, "cover", selection)
         }
         assertEquals(listOf(listOf("generateStreamingWithImage", "on-device", "stable")), fake.calls)
+    }
+
+    @Test fun exactNetworkImageAndAgentTextRoutingWithNoToolCapabilities() = withImage { image ->
+        val fake = FakeService()
+        val selection = ScanModelSelection(profileId = "lan-123", textProfileId = "agent-1")
+        assertEquals("complete", LocalBookInference.generateWithImage(fake.service, image, "cover", selection))
+        assertEquals("agent answer", LocalBookInference.generateText(fake.service, "summary", selection))
+        assertEquals(listOf(listOf("generateStreamingWithImage", "lan-123", ""),
+            listOf("generateAgentStreaming", "agent-1")), fake.calls)
+        fake.profiles = "[]"
+        assertThrows(LocalBookInference.SelectionFailure::class.java) {
+            LocalBookInference.generateWithImage(fake.service, image, "cover", selection)
+        }
+        assertEquals(2, fake.calls.size)
     }
 }

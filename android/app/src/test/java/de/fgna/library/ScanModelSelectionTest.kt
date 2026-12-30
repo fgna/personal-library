@@ -39,4 +39,20 @@ class ScanModelSelectionTest {
         assertEquals(ScanModelSelection.Status.NO_MODELS, selection.status(6, emptyList(), false))
         assertEquals(ScanModelSelection.Status.DEFAULT_NOT_READY, selection.status(6, listOf("other"), false))
     }
+
+    @Test fun serverProfileAndAgentRoutesAreExactAndCapabilityChecked() {
+        val lan = ScanProviderProfile("lan-123", true, true, true, false)
+        val agent = ScanProviderProfile("agent-1", true, true, false, true)
+        val profiles = listOf(lan, agent)
+        val selection = ScanModelSelection(profileId = lan.id, textProfileId = agent.id)
+        assertEquals(ScanModelSelection.Route.Explicit(lan.id, ""), selection.route(6, true, profiles))
+        assertEquals(ScanModelSelection.Route.Agent(agent.id), selection.route(6, false, profiles))
+        assertEquals(ScanModelSelection.Route.Explicit(lan.id, ""), selection.copy(textProfileId = "").route(6, false, profiles))
+        assertThrows(IllegalArgumentException::class.java) {
+            selection.copy(profileId = agent.id).route(6, true, profiles)
+        }
+        assertThrows(IllegalArgumentException::class.java) { selection.route(6, true, listOf(agent)) }
+        assertThrows(IllegalArgumentException::class.java) { selection.route(6, false, listOf(lan)) }
+        assertThrows(IllegalArgumentException::class.java) { selection.route(5, true, profiles) }
+    }
 }

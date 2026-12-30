@@ -53,17 +53,39 @@ internal object LocalBookInference {
     private fun ids(models: JSONArray): List<String> = (0 until models.length())
         .mapNotNull { models.optJSONObject(it)?.optString("id")?.takeIf(String::isNotBlank) }
 
+    private fun profiles(service: ILlmService, api: Int): JSONArray =
+        if (api >= 2) JSONArray(service.providerProfilesJson) else JSONArray()
+
+    internal fun parseProfiles(raw: JSONArray): List<ScanProviderProfile> =
+        (0 until raw.length()).mapNotNull { index ->
+            val item = raw.optJSONObject(index) ?: return@mapNotNull null
+            val id = item.optString("id").takeIf(String::isNotBlank) ?: return@mapNotNull null
+            ScanProviderProfile(id, item.optBoolean("ready"), item.optBoolean("supportsText", true),
+                item.optBoolean("supportsImage"), item.optString("type") == "agent" || id == "agent")
+        }
+
     fun modelStatus(selection: ScanModelSelection): JSONObject {
         val status = JSONObject().put("selectedId", selection.id)
+            .put("selectedProfileId", selection.profileId).put("selectedTextProfileId", selection.textProfileId)
         return try {
             withService { service ->
                 val api = apiVersion(service)
                 val available = models(service, api)
                 val defaultReady = service.isModelReady
-                status.put("api", api)
-                    .put("models", available)
+                val rawProfiles = profiles(service, api)
+                val discovered = parseProfiles(rawProfiles)
+                val scanState = if (selection.profileId == ScanModelSelection.PROFILE)
+                    selection.status(api, ids(available), defaultReady)
+                else selection.profileStatus(api, selection.profileId, true, discovered)
+                val textState = when (selection.textProfileId) {
+                    "" -> ScanModelSelection.Status.READY
+                    ScanModelSelection.PROFILE -> if (defaultReady) ScanModelSelection.Status.READY else ScanModelSelection.Status.DEFAULT_NOT_READY
+                    else -> selection.profileStatus(api, selection.textProfileId, false, discovered)
+                }
+                status.put("api", api).put("models", available).put("profiles", rawProfiles)
                     .put("activeName", service.activeModelName.orEmpty())
-                    .put("status", selection.status(api, ids(available), defaultReady).name)
+                    .put("scanStatus", scanState.name).put("textStatus", textState.name)
+                    .put("status", if (scanState == ScanModelSelection.Status.READY) textState.name else scanState.name)
             }
         } catch (error: Exception) {
             status.put("status", when (error) {
@@ -73,22 +95,30 @@ internal object LocalBookInference {
         }
     }
 
+    private fun selectionError(code: String): String = when (code) {
+        "OLD_API" -> language("Bitte Android LLM Service aktualisieren.", "Update Android LLM Service.")
+        "PROFILE_REMOVED", "UNKNOWN_PROVIDER", "PROVIDER_ACCESS_DENIED" -> language(
+            "Profil nicht verfügbar. Bitte Personal Library im Android LLM Service freigeben oder ein anderes Profil wählen.",
+            "Profile unavailable. Authorize Personal Library in Android LLM Service or choose another profile.")
+        "IMAGE_UNSUPPORTED" -> language("Dieses Profil unterstützt keine Fotos. Bitte ein bildfähiges Modell wählen.", "This profile does not support photos. Choose an image-capable model.")
+        "TEXT_UNSUPPORTED" -> language("Dieses Profil unterstützt keinen Text.", "This profile does not support text.")
+        else -> language("Profil oder Modell nicht bereit. Bitte Android LLM Service und Einstellungen prüfen.", "Profile or model not ready. Check Android LLM Service and Settings.")
+    }
+
     private fun validate(service: ILlmService, selection: ScanModelSelection, image: Boolean): ScanModelSelection.Route {
-        if (selection.id.isEmpty()) {
-            check(service.isModelReady) { language(
-                "Im Android LLM Service ist kein Modell bereit. Bitte dort ein Modell auswählen oder importieren.",
-                "No model is ready. Select or import a model in Android LLM Service."
-            ) }
+        val target = if (!image && selection.textProfileId.isNotEmpty()) selection.textProfileId else selection.profileId
+        val id = if (!image && selection.textProfileId.isNotEmpty()) "" else selection.id
+        if (target == ScanModelSelection.PROFILE && id.isEmpty()) {
+            check(service.isModelReady) { selectionError("DEFAULT_NOT_READY") }
             return ScanModelSelection.Route.Legacy
         }
         val api = apiVersion(service)
-        val route = try { selection.route(api, image) } catch (_: IllegalArgumentException) {
-            throw SelectionFailure(language(
-                "Bitte Android LLM Service aktualisieren oder den Service-Standard auswählen.",
-                "Update Android LLM Service or choose the service default."
-            ))
+        val route = try {
+            selection.route(api, image, if (target == ScanModelSelection.PROFILE) emptyList() else parseProfiles(profiles(service, api)))
+        } catch (error: IllegalArgumentException) {
+            throw SelectionFailure(selectionError(error.message.orEmpty()))
         }
-        if (selection.id !in ids(models(service, api))) throw SelectionFailure(language(
+        if (target == ScanModelSelection.PROFILE && id !in ids(models(service, api))) throw SelectionFailure(language(
             "Das ausgewählte Modell ist nicht mehr verfügbar. Bitte in den Einstellungen ein Modell auswählen.",
             "The selected model is no longer available. Choose a model in Settings."
         ))
@@ -98,7 +128,7 @@ internal object LocalBookInference {
     private fun <T> selected(selection: ScanModelSelection, block: () -> T): T = try {
         block()
     } catch (error: Exception) {
-        if (selection.id.isEmpty() || error is SelectionFailure || error is InterruptedException) throw error
+        if (!selection.explicit || error is SelectionFailure || error is InterruptedException) throw error
         throw SelectionFailure(if (error is ServiceUnavailable) error.message.orEmpty() else language(
             "Das ausgewählte Modell ist nicht verfügbar. Bitte Service und Einstellungen prüfen und erneut versuchen.",
             "The selected model is unavailable. Check the service and Settings and try again."
@@ -135,6 +165,10 @@ internal object LocalBookInference {
             when (val route = validate(service, selection, image = false)) {
                 ScanModelSelection.Route.Legacy ->
                     awaitResult(service, RequestKind.TEXT) { callback -> service.generate(prompt, callback) }
+                is ScanModelSelection.Route.Agent ->
+                    awaitStreaming(service, RequestKind.TEXT, timeoutSeconds) { requestId, callback ->
+                        service.generateAgentStreaming(requestId, route.profileId, prompt, "[]", null, callback)
+                    }
                 is ScanModelSelection.Route.Explicit ->
                     awaitStreaming(service, RequestKind.TEXT, timeoutSeconds) { requestId, callback ->
                         service.generateStreaming(requestId, route.profileId, route.modelId, prompt, callback)
@@ -147,6 +181,7 @@ internal object LocalBookInference {
             val route = validate(service, selection, image = true)
             ParcelFileDescriptor.open(image, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
                 when (route) {
+                    is ScanModelSelection.Route.Agent -> throw SelectionFailure(selectionError("IMAGE_UNSUPPORTED"))
                     ScanModelSelection.Route.Legacy ->
                         awaitResult(service, RequestKind.IMAGE) { callback -> service.generateWithImage(prompt, descriptor, callback) }
                     is ScanModelSelection.Route.Explicit ->
@@ -407,6 +442,8 @@ internal object LocalBookInference {
         val cleanCode = code.orEmpty().trim().uppercase(Locale.ROOT)
         val cleanMessage = message.orEmpty().trim()
         return when (cleanCode) {
+            "UNKNOWN_PROVIDER", "PROVIDER_ACCESS_DENIED" -> selectionError(cleanCode)
+            "NETWORK_FAILURE" -> language("Server nicht erreichbar. Bitte Verbindung und Android LLM Service prüfen.", "Server unavailable. Check your connection and Android LLM Service.")
             "UNKNOWN_MODEL" -> language(
                 "Das ausgewählte Modell ist nicht verfügbar. Bitte in den Einstellungen ein Modell auswählen.",
                 "The selected model is unavailable. Choose a model in Settings."

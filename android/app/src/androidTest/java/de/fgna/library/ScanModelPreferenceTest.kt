@@ -19,6 +19,10 @@ class ScanModelPreferenceTest {
             assertTrue(reopened.save(""))
             assertEquals("", first.read().id)
             assertEquals("model-id", snapshot.id)
+            assertTrue(first.save("", "lan-123"))
+            assertTrue(first.saveText("agent-1"))
+            assertEquals(ScanModelSelection("", "lan-123", "agent-1"), reopened.read())
+            assertEquals("model-id", snapshot.id)
         } finally {
             prefs.edit().clear().commit()
         }

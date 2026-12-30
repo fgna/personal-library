@@ -40,8 +40,11 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         deleteLegacyLocalModel()
+        val selected = selectedScanModel()
         pendingScanSelection = ScanModelSelection(
-            savedInstanceState?.getString(ScanModelSelection.PREFERENCE_KEY) ?: selectedScanModel().id
+            savedInstanceState?.getString(ScanModelSelection.PREFERENCE_KEY) ?: selected.id,
+            savedInstanceState?.getString(ScanModelSelection.PROFILE_KEY) ?: selected.profileId,
+            savedInstanceState?.getString(ScanModelSelection.TEXT_PROFILE_KEY) ?: selected.textProfileId,
         )
 
         val assetLoader = WebViewAssetLoader.Builder()
@@ -68,6 +71,8 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString(ScanModelSelection.PREFERENCE_KEY, pendingScanSelection.id)
+        outState.putString(ScanModelSelection.PROFILE_KEY, pendingScanSelection.profileId)
+        outState.putString(ScanModelSelection.TEXT_PROFILE_KEY, pendingScanSelection.textProfileId)
         super.onSaveInstanceState(outState)
     }
 
@@ -297,20 +302,29 @@ class MainActivity : Activity() {
             } catch (error: Exception) {
                 future.cancel(true)
                 JSONObject().put("selectedId", selection.id)
+                    .put("selectedProfileId", selection.profileId).put("selectedTextProfileId", selection.textProfileId)
                     .put("status", if (error is TimeoutException) "TIMEOUT" else "SERVICE_ERROR")
                     .toString()
             }
         }
 
         @JavascriptInterface
-        fun setLlmModelId(id: String): Boolean =
-            scanModelPreferences.save(id)
+        fun setLlmModelId(id: String): Boolean = scanModelPreferences.save(id)
+
+        @JavascriptInterface
+        fun setLlmScanProfile(profileId: String): Boolean =
+            scanModelPreferences.save("", profileId)
+
+        @JavascriptInterface
+        fun setLlmTextProfile(profileId: String): Boolean =
+            scanModelPreferences.saveText(profileId)
 
         @JavascriptInterface
         fun openLlmServiceSetup() {
             runOnUiThread {
                 runCatching {
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/fgna/android-llm-service/releases")))
+                    val launch = packageManager.getLaunchIntentForPackage("de.fgna.androidllmservice")
+                    startActivity(launch ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/fgna/android-llm-service/releases")))
                 }.onFailure { showNativeError("https://github.com/fgna/android-llm-service/releases") }
             }
         }
