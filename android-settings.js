@@ -61,20 +61,81 @@
 
   function readServiceStatus() {
     try {
-      const ready = !!native.isLlmServiceReady();
-      const modelName = ready && native.getLlmServiceModelName ? String(native.getLlmServiceModelName() || '') : '';
-      return { ready, modelName };
+      return JSON.parse(native.getLlmModelStatus());
     } catch (e) {
       console.error('Android LLM Service status check failed', e);
-      return { ready: false, modelName: '' };
+      return { status: 'SERVICE_ERROR', models: [], selectedId: '' };
     }
   }
 
-  function openSettings() {
+  function modelLabels() {
+    return isGerman() ? {
+      model: 'Modell für Buchscans', default: 'Service-Standard verwenden', missing: 'Nicht verfügbares Modell',
+      READY: 'Modell bereit', OLD_API: 'Android LLM Service aktualisieren oder Service-Standard wählen.',
+      NO_MODELS: 'In Android LLM Service ein Modell importieren.',
+      MODEL_REMOVED: 'Ausgewähltes Modell nicht verfügbar. Bitte ein anderes Modell wählen.',
+      DEFAULT_NOT_READY: 'In Android LLM Service ein Standardmodell auswählen.',
+      NO_SERVICE: 'Android LLM Service installieren oder öffnen.',
+      SERVICE_ERROR: 'Android LLM Service nicht erreichbar. Bitte erneut versuchen.',
+      TIMEOUT: 'Verbindung zu Android LLM Service dauert zu lange. Bitte erneut versuchen.',
+      update: 'Für die Modellauswahl bei Buchscans ist Android LLM Service API 6 erforderlich.',
+      setup: 'Android LLM Service installieren / aktualisieren', saveError: 'Modellauswahl konnte nicht gespeichert werden.'
+    } : {
+      model: 'Book scan model', default: 'Use service default', missing: 'Unavailable model',
+      READY: 'Model ready', OLD_API: 'Update Android LLM Service or choose the service default.',
+      NO_MODELS: 'Import a model in Android LLM Service.',
+      MODEL_REMOVED: 'Selected model unavailable. Choose another model.',
+      DEFAULT_NOT_READY: 'Select a default model in Android LLM Service.',
+      NO_SERVICE: 'Install or open Android LLM Service.',
+      SERVICE_ERROR: 'Android LLM Service unavailable. Try again.',
+      TIMEOUT: 'Connecting to Android LLM Service timed out. Try again.',
+      update: 'Book scan model selection requires Android LLM Service API 6.',
+      setup: 'Install / update Android LLM Service', saveError: 'Could not save model selection.'
+    };
+  }
+
+  function renderModelSettings(sheet, service) {
+    const L = modelLabels();
+    const select = sheet.querySelector('#android-scan-model');
+    const status = sheet.querySelector('#android-model-status');
+    const setup = sheet.querySelector('#android-model-setup');
+    const selected = service.selectedId || '';
+    const models = Array.isArray(service.models) ? service.models.filter(m => typeof m.id === 'string' && m.id) : [];
+    const option = (id, name, disabled = false) => {
+      const row = document.createElement('option');
+      row.value = id;
+      row.textContent = name;
+      row.disabled = disabled;
+      select.appendChild(row);
+    };
+    select.textContent = '';
+    option('', L.default);
+    for (const model of models) option(model.id, model.name || model.id, service.api < 6);
+    if (selected && !models.some(m => m.id === selected)) option(selected, L.missing, true);
+    select.value = selected;
+    const name = selected ? models.find(m => m.id === selected)?.name : service.activeName;
+    let message = L[service.status] || L.SERVICE_ERROR;
+    if (service.status === 'READY' && name) message += ' · ' + name;
+    if (service.api != null && service.api < 6 && service.status !== 'OLD_API') message += ' ' + L.update;
+    status.textContent = message;
+    setup.hidden = !['NO_SERVICE', 'OLD_API', 'SERVICE_ERROR', 'TIMEOUT'].includes(service.status) &&
+      !(service.api != null && service.api < 6);
+    setup.onclick = () => native.openLlmServiceSetup();
+    select.onchange = () => {
+      try {
+        if (!native.setLlmModelId(select.value)) throw new Error(L.saveError);
+        renderModelSettings(sheet, readServiceStatus());
+      } catch (e) {
+        select.value = selected;
+        status.textContent = L.saveError;
+      }
+    };
+  }
+
+  function openSettings(service = null) {
     if (document.getElementById('android-settings-overlay')) return;
     const L = labels();
     const imported = !!native.isManualOverride();
-    const service = readServiceStatus();
     const currentLang = isGerman() ? 'de' : 'en';
     const { overlay, sheet } = sheetBase('android-settings-overlay');
 
@@ -94,9 +155,15 @@
       <button id="android-export-json" style="width:100%;text-align:left;border-top:1px solid var(--rule);padding:15px 2px;font-family:var(--sans);font-size:15px">${L.exportJson}</button>
       ${imported ? `<button id="android-use-remote" style="width:100%;text-align:left;border-top:1px solid var(--rule);padding:15px 2px;font-family:var(--sans);font-size:15px;color:var(--oxblood)">${L.useRemote}</button>` : ''}
       <div style="font-family:var(--mono);font-size:10px;text-transform:uppercase;letter-spacing:.12em;color:var(--ink-3);margin:24px 0 5px">${L.localAi}</div>
-      <div id="android-model-status" style="font-family:var(--serif);font-size:15px;margin-bottom:8px">${service.ready ? `${L.serviceReady}${service.modelName ? ` · ${escapeHtml(service.modelName)}` : ''}` : L.serviceUnavailable}</div>
+      <div id="android-model-settings">
+        <label for="android-scan-model" style="font-family:var(--serif);font-size:15px">${modelLabels().model}</label>
+        <select id="android-scan-model" style="display:block;width:100%;margin:8px 0;padding:10px;border:1px solid var(--rule);background:var(--paper);color:var(--ink);font:inherit"></select>
+        <div id="android-model-status" role="status" style="font-family:var(--serif);font-size:14px;margin-bottom:8px"></div>
+        <button id="android-model-setup" type="button" style="font-size:14px;color:var(--oxblood)">${modelLabels().setup}</button>
+      </div>
     `;
 
+    renderModelSettings(sheet, service || readServiceStatus());
     const close = () => overlay.remove();
     overlay.addEventListener('click', e => { if (e.target === overlay) close(); });
     sheet.querySelector('#android-settings-close').onclick = close;
@@ -107,6 +174,10 @@
     const remote = sheet.querySelector('#android-use-remote');
     if (remote) remote.onclick = () => { close(); native.useRemoteBooks(); };
   }
+
+  // Shared with the Android-only camera/photo source picker.
+  window.__openAndroidSettings = openSettings;
+  window.__readAndroidLlmStatus = readServiceStatus;
 
   function showBusy(text) {
     removeBusy();
@@ -129,7 +200,7 @@
     }
     const L = labels();
     const service = readServiceStatus();
-    if (!service.ready) {
+    if (service.status !== 'READY') {
       openSettings();
       return;
     }
@@ -313,7 +384,7 @@
     settings.setAttribute('aria-label', labels().settings);
     settings.style.cssText = 'width:42px;height:42px;display:grid;place-items:center;color:var(--ink);position:relative;z-index:3;pointer-events:auto;touch-action:manipulation;';
     settings.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.56V21h-4v-.08A1.7 1.7 0 0 0 8.97 19.36a1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3v-4h.08A1.7 1.7 0 0 0 4.64 8.94a1.7 1.7 0 0 0-.34-1.88L4.24 7l2.83-2.83.06.06A1.7 1.7 0 0 0 9 4.57 1.7 1.7 0 0 0 10.03 3H10V3h4v.08A1.7 1.7 0 0 0 15.03 4.64a1.7 1.7 0 0 0 1.88-.34l.06-.06L19.8 7l-.06.06a1.7 1.7 0 0 0-.34 1.88A1.7 1.7 0 0 0 20.96 10H21v4h-.08A1.7 1.7 0 0 0 19.4 15z"/></svg>';
-    settings.onclick = openSettings;
+    settings.onclick = () => openSettings();
 
     actions.appendChild(scan);
     actions.appendChild(settings);

@@ -35,9 +35,13 @@ Use `books.example.json` in the repository root as a privacy-safe example of the
 
 The Android app includes a camera-based add-book workflow. Image identification and enrichment are delegated to the separate Android LLM Service through its Binder API.
 
-The Personal Library app does not bundle an API key or a private model credential. The Android LLM Service is responsible for the configured inference provider. The target service architecture supports inference directly on the phone, on a trusted local server or through an explicitly configured external API while preserving the same client boundary.
+In Android Settings, under Android LLM Service, select **Book scan model**. The default option uses the service's active model as before. With service API 6 or newer, you can select any imported on-device model by its display name. Choose a model that supports images. Personal Library stores only its stable ID in app preferences and uses that selection for the entire scan, including author recovery and text enrichment. The catalog and the service's global model selection are unchanged.
 
-If the service is missing, cannot bind, has no ready model/provider, or lacks a required capability, the app should surface an explicit error rather than silently falling back to another provider.
+If a selected model is removed, update the selection in Settings. On older service versions, keep the service default or update Android LLM Service. Personal Library never substitutes a different model or a remote inference provider. It does not bundle model files, API keys or private model credentials.
+
+If the service is missing, cannot bind, has no ready model/provider, or lacks a required capability, the app surfaces an explicit error rather than silently falling back to another provider.
+
+Focused verification: from the repository root, run `node --test tests/android-model-settings.test.cjs`. With the Android SDK installed, run `cd android && ./gradlew testDebugUnitTest assembleDebug`. The mocked Binder routing and preference tests use `./gradlew connectedDebugAndroidTest` on an isolated emulator or test device.
 
 ## Local backup
 

@@ -4,7 +4,7 @@ import org.json.JSONObject
 import java.util.Locale
 
 internal object ScannedMetadataPostProcessor {
-    fun apply(recognized: JSONObject, enriched: JSONObject): JSONObject {
+    fun apply(recognized: JSONObject, enriched: JSONObject, selection: ScanModelSelection): JSONObject {
         val normalizedRecognized = JSONObject(recognized.toString()).apply {
             val title = normalizeOcrTitle(optString("title", ""))
             if (title.isNotBlank()) put("title", title)
@@ -36,6 +36,7 @@ internal object ScannedMetadataPostProcessor {
             author = result.optString("author"),
             sourceText = sourcedSummary,
             allowedGenres = allowedGenres,
+            selection = selection,
         ) ?: return result
 
         val germanSummary = localized.optString("summary", "").trim()
@@ -87,6 +88,7 @@ internal object ScannedMetadataPostProcessor {
         author: String,
         sourceText: String,
         allowedGenres: List<String>,
+        selection: ScanModelSelection,
     ): JSONObject? {
         val prompt = """
             Arbeite ausschließlich mit der folgenden verifizierten Quellenbeschreibung eines Buches.
@@ -118,7 +120,7 @@ internal object ScannedMetadataPostProcessor {
         """.trimIndent()
 
         return runCatching {
-            val raw = LocalBookInference.enrich(prompt)
+            val raw = LocalBookInference.enrich(prompt, selection)
                 .replace("```json", "", ignoreCase = true)
                 .replace("```", "")
                 .trim()
@@ -126,7 +128,7 @@ internal object ScannedMetadataPostProcessor {
             val end = raw.lastIndexOf('}')
             if (start < 0 || end <= start) return@runCatching null
             JSONObject(raw.substring(start, end + 1))
-        }.getOrNull()
+        }.getOrElse { if (it is LocalBookInference.SelectionFailure || it is InterruptedException) throw it else null }
     }
 
     private fun normalizeLanguage(value: String): String = when (value.trim().lowercase(Locale.ROOT)) {

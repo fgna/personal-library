@@ -20,12 +20,19 @@ import java.net.URL
 import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 class MainActivity : Activity() {
     private lateinit var webView: WebView
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val modelStatusExecutor = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("library", MODE_PRIVATE) }
     private var pendingCapture: File? = null
+    private var pendingScanSelection = ScanModelSelection()
+
+    private val scanModelPreferences by lazy { ScanModelPreferences(prefs) }
+    private fun selectedScanModel() = scanModelPreferences.read()
     private var pendingRecognition: JSONObject? = null
     private var pendingMetadata: JSONObject? = null
 
@@ -33,6 +40,9 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         deleteLegacyLocalModel()
+        pendingScanSelection = ScanModelSelection(
+            savedInstanceState?.getString(ScanModelSelection.PREFERENCE_KEY) ?: selectedScanModel().id
+        )
 
         val assetLoader = WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
@@ -54,6 +64,11 @@ class MainActivity : Activity() {
 
         setContentView(webView)
         loadApp()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString(ScanModelSelection.PREFERENCE_KEY, pendingScanSelection.id)
+        super.onSaveInstanceState(outState)
     }
 
     private fun loadApp() {
@@ -148,10 +163,11 @@ class MainActivity : Activity() {
     private fun identifyCapturedBook(file: File) {
         pendingRecognition = null
         pendingMetadata = null
+        val selection = pendingScanSelection
         evaluate("window.__bookScanStatus && window.__bookScanStatus('running', null);")
         ioExecutor.execute {
             runCatching {
-                val raw = LocalBookInference.identify(file.absolutePath)
+                val raw = LocalBookInference.identify(file.absolutePath, selection)
                 val recognized = parseRecognition(raw)
                 pendingRecognition = JSONObject(recognized.toString())
                 evaluate("window.__bookScanStatus && window.__bookScanStatus('checking', null);")
@@ -159,8 +175,9 @@ class MainActivity : Activity() {
                     recognized = recognized,
                     catalogJson = activeJsonForExport(),
                     userConfirmedIdentity = false,
+                    selection = selection,
                 )
-                ScannedMetadataPostProcessor.apply(recognized, enriched)
+                ScannedMetadataPostProcessor.apply(recognized, enriched, selection)
             }.onSuccess { result ->
                 if (result.optBoolean("_identity_verified", false)) {
                     pendingMetadata = result
@@ -182,6 +199,7 @@ class MainActivity : Activity() {
         val cleanAuthor = author.trim()
         require(cleanTitle.isNotBlank()) { "Titel darf nicht leer sein." }
 
+        val selection = pendingScanSelection
         val recognized = pendingRecognition?.let { JSONObject(it.toString()) } ?: JSONObject()
         recognized.put("title", cleanTitle)
         recognized.put("author", cleanAuthor)
@@ -195,8 +213,9 @@ class MainActivity : Activity() {
                     recognized = recognized,
                     catalogJson = activeJsonForExport(),
                     userConfirmedIdentity = true,
+                    selection = selection,
                 )
-                ScannedMetadataPostProcessor.apply(recognized, enriched)
+                ScannedMetadataPostProcessor.apply(recognized, enriched, selection)
             }.onSuccess { result ->
                 pendingRecognition = JSONObject(recognized.toString())
                 pendingMetadata = result
@@ -245,6 +264,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         ioExecutor.shutdownNow()
+        modelStatusExecutor.shutdownNow()
         if (::webView.isInitialized) webView.destroy()
         super.onDestroy()
     }
@@ -269,10 +289,31 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
-        fun isLlmServiceReady(): Boolean = LocalBookInference.isReady()
+        fun getLlmModelStatus(): String {
+            val selection = selectedScanModel()
+            val future = modelStatusExecutor.submit<JSONObject> { LocalBookInference.modelStatus(selection) }
+            return try {
+                future.get(7, TimeUnit.SECONDS).toString()
+            } catch (error: Exception) {
+                future.cancel(true)
+                JSONObject().put("selectedId", selection.id)
+                    .put("status", if (error is TimeoutException) "TIMEOUT" else "SERVICE_ERROR")
+                    .toString()
+            }
+        }
 
         @JavascriptInterface
-        fun getLlmServiceModelName(): String = LocalBookInference.activeModelName()
+        fun setLlmModelId(id: String): Boolean =
+            scanModelPreferences.save(id)
+
+        @JavascriptInterface
+        fun openLlmServiceSetup() {
+            runOnUiThread {
+                runCatching {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/fgna/android-llm-service/releases")))
+                }.onFailure { showNativeError("https://github.com/fgna/android-llm-service/releases") }
+            }
+        }
 
         @JavascriptInterface
         fun importBooks() {
@@ -305,6 +346,7 @@ class MainActivity : Activity() {
                 val directory = File(cacheDir, "book-captures").apply { mkdirs() }
                 val output = File(directory, "book-${System.currentTimeMillis()}.jpg")
                 pendingCapture = output
+                pendingScanSelection = selectedScanModel()
                 pendingRecognition = null
                 pendingMetadata = null
                 startActivityForResult(
@@ -319,6 +361,7 @@ class MainActivity : Activity() {
         fun chooseBookPhoto() {
             runOnUiThread {
                 pendingCapture = null
+                pendingScanSelection = selectedScanModel()
                 pendingRecognition = null
                 pendingMetadata = null
                 startActivityForResult(

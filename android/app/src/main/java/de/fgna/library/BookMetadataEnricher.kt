@@ -15,6 +15,7 @@ internal object BookMetadataEnricher {
         recognized: JSONObject,
         catalogJson: String,
         userConfirmedIdentity: Boolean = false,
+        selection: ScanModelSelection,
     ): JSONObject {
         val scannedTitle = recognized.getString("title").trim()
         val candidates = visibleAuthorCandidates(recognized)
@@ -80,6 +81,7 @@ internal object BookMetadataEnricher {
                 author = selectedAuthor,
                 description = metadata.optString("summary", "").trim(),
                 keywords = metadata.optJSONArray("keywords"),
+                selection = selection,
             )
         } else ""
 
@@ -431,6 +433,7 @@ internal object BookMetadataEnricher {
         author: String,
         description: String,
         keywords: JSONArray?,
+        selection: ScanModelSelection,
     ): String {
         if (description.isBlank()) return ""
         val keywordText = buildList {
@@ -454,8 +457,8 @@ internal object BookMetadataEnricher {
             ${description.take(3500)}
         """.trimIndent()
 
-        return runCatching { LocalBookInference.enrich(prompt) }
-            .getOrDefault("")
+        return runCatching { LocalBookInference.enrich(prompt, selection) }
+            .getOrElse { if (it is LocalBookInference.SelectionFailure || it is InterruptedException) throw it else "" }
             .replace("```", "")
             .trim()
             .trim('"', '\'', '“', '”')
