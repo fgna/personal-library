@@ -32,6 +32,7 @@
     const walker = document.createTreeWalker(root || document.body, NodeFilter.SHOW_TEXT);
     let node;
     while ((node = walker.nextNode())) {
+      if (node.parentElement?.closest('#android-model-settings')) continue;
       const next = replaceText(node.nodeValue);
       if (next !== node.nodeValue) node.nodeValue = next;
     }
@@ -42,39 +43,6 @@
         if (value) root.setAttribute(attr, replaceText(value));
       }
     }
-  }
-
-  function showLlmRequirement() {
-    if (document.getElementById('android-llm-requirement')) return;
-
-    const de = isGerman();
-    const overlay = document.createElement('div');
-    overlay.id = 'android-llm-requirement';
-    overlay.style.cssText = 'position:fixed;inset:0;z-index:380;background:rgba(28,28,30,.36);display:flex;align-items:flex-end;';
-
-    const sheet = document.createElement('div');
-    sheet.style.cssText = 'width:100%;background:var(--paper);border-top:1px solid var(--ink);padding:22px 18px calc(22px + var(--safe-bot));box-shadow:0 -18px 50px rgba(28,28,30,.16);';
-    sheet.innerHTML = `
-      <div class="display" style="font-size:24px;margin-bottom:14px">${de ? 'Buch scannen' : 'Scan book'}</div>
-      <div style="font-family:var(--serif);font-size:16px;line-height:1.5;margin-bottom:18px">
-        ${de
-          ? 'Zum Erkennen eines fotografierten Buches wird der Android LLM Service benötigt. Die Bibliothek selbst funktioniert auch ohne diesen Service.'
-          : 'Android LLM Service is required to recognize a photographed book. The library itself works without this service.'}
-      </div>
-      <a id="android-llm-install" href="https://github.com/fgna/android-llm-service/releases" style="display:block;width:100%;box-sizing:border-box;border-top:1px solid var(--ink);padding:15px 2px;font-family:var(--sans);font-size:15px;color:var(--oxblood);text-decoration:none">
-        ${de ? 'Android LLM Service installieren / einrichten' : 'Install / set up Android LLM Service'}
-      </a>
-      <button id="android-llm-close" style="width:100%;text-align:left;border-top:1px solid var(--rule);padding:15px 2px;font-family:var(--sans);font-size:15px">
-        ${de ? 'Schließen' : 'Close'}
-      </button>
-    `;
-
-    overlay.appendChild(sheet);
-    document.body.appendChild(overlay);
-
-    const close = () => overlay.remove();
-    overlay.addEventListener('click', event => { if (event.target === overlay) close(); });
-    sheet.querySelector('#android-llm-close').onclick = close;
   }
 
   function showScanSourceChoice() {
@@ -135,11 +103,9 @@
     if (scan) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      let ready = false;
-      try { ready = !!window.AndroidBookSource.isLlmServiceReady(); }
-      catch (_) { ready = false; }
-      if (!ready) {
-        showLlmRequirement();
+      const service = window.__readAndroidLlmStatus();
+      if (service.status !== 'READY') {
+        window.__openAndroidSettings(service);
         return;
       }
       showScanSourceChoice();
@@ -154,6 +120,7 @@
     for (const mutation of mutations) {
       for (const node of mutation.addedNodes) {
         if (node.nodeType === Node.TEXT_NODE) {
+          if (node.parentElement?.closest('#android-model-settings')) continue;
           const next = replaceText(node.nodeValue);
           if (next !== node.nodeValue) node.nodeValue = next;
         } else if (node.nodeType === Node.ELEMENT_NODE) {

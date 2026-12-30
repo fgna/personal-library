@@ -7,14 +7,18 @@ import android.content.ServiceConnection
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.IBinder
+import android.os.RemoteException
+import android.os.DeadObjectException
 import android.os.ParcelFileDescriptor
 import de.fgna.androidllmservice.ILlmCallback
 import de.fgna.androidllmservice.ILlmService
+import de.fgna.androidllmservice.ILlmStreamCallback
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -29,55 +33,140 @@ internal object LocalBookInference {
         appContext = context.applicationContext
     }
 
-    fun isReady(): Boolean = runCatching { withService { it.isModelReady } }.getOrDefault(false)
+    private fun language(de: String, en: String): String =
+        if (appContext?.getSharedPreferences("library", Context.MODE_PRIVATE)
+                ?.getString("ui_language", "") == "de") de else en
 
-    fun activeModelName(): String = runCatching { withService { it.activeModelName } }.getOrDefault("")
+    internal class SelectionFailure(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
 
-    fun identify(imagePath: String): String {
+    private fun apiVersion(service: ILlmService): Int = try {
+        service.apiVersion
+    } catch (error: RemoteException) {
+        if (error is DeadObjectException || !service.asBinder().isBinderAlive) throw error
+        // Older AIDL stubs do not implement this transaction.
+        0
+    }
+
+    private fun models(service: ILlmService, api: Int): JSONArray =
+        if (api >= 2) JSONArray(service.modelsJson) else JSONArray()
+
+    private fun ids(models: JSONArray): List<String> = (0 until models.length())
+        .mapNotNull { models.optJSONObject(it)?.optString("id")?.takeIf(String::isNotBlank) }
+
+    fun modelStatus(selection: ScanModelSelection): JSONObject {
+        val status = JSONObject().put("selectedId", selection.id)
+        return try {
+            withService { service ->
+                val api = apiVersion(service)
+                val available = models(service, api)
+                val defaultReady = service.isModelReady
+                status.put("api", api)
+                    .put("models", available)
+                    .put("activeName", service.activeModelName.orEmpty())
+                    .put("status", selection.status(api, ids(available), defaultReady).name)
+            }
+        } catch (error: Exception) {
+            status.put("status", when (error) {
+                is ServiceUnavailable -> error.code
+                else -> "SERVICE_ERROR"
+            })
+        }
+    }
+
+    private fun validate(service: ILlmService, selection: ScanModelSelection, image: Boolean): ScanModelSelection.Route {
+        if (selection.id.isEmpty()) {
+            check(service.isModelReady) { language(
+                "Im Android LLM Service ist kein Modell bereit. Bitte dort ein Modell auswählen oder importieren.",
+                "No model is ready. Select or import a model in Android LLM Service."
+            ) }
+            return ScanModelSelection.Route.Legacy
+        }
+        val api = apiVersion(service)
+        val route = try { selection.route(api, image) } catch (_: IllegalArgumentException) {
+            throw SelectionFailure(language(
+                "Bitte Android LLM Service aktualisieren oder den Service-Standard auswählen.",
+                "Update Android LLM Service or choose the service default."
+            ))
+        }
+        if (selection.id !in ids(models(service, api))) throw SelectionFailure(language(
+            "Das ausgewählte Modell ist nicht mehr verfügbar. Bitte in den Einstellungen ein Modell auswählen.",
+            "The selected model is no longer available. Choose a model in Settings."
+        ))
+        return route
+    }
+
+    private fun <T> selected(selection: ScanModelSelection, block: () -> T): T = try {
+        block()
+    } catch (error: Exception) {
+        if (selection.id.isEmpty() || error is SelectionFailure || error is InterruptedException) throw error
+        throw SelectionFailure(if (error is ServiceUnavailable) error.message.orEmpty() else language(
+            "Das ausgewählte Modell ist nicht verfügbar. Bitte Service und Einstellungen prüfen und erneut versuchen.",
+            "The selected model is unavailable. Check the service and Settings and try again."
+        ), error)
+    }
+
+    fun identify(imagePath: String, selection: ScanModelSelection): String {
         val image = File(imagePath)
         require(image.isFile && image.length() > 0L) { "Bilddatei fehlt." }
-        return withService { service ->
-            val initial = generateWithImage(service, image, identifyPrompt())
-            if (!needsAuthorRecovery(initial)) {
-                initial
-            } else {
-                val recoveries = focusedAuthorRecoveries(service, image)
-                if (recoveries.isEmpty()) initial else mergeAuthorRecoveries(initial, recoveries)
+        return selected(selection) {
+            withService { service ->
+                val initial = generateWithImage(service, image, identifyPrompt(), selection)
+                if (!needsAuthorRecovery(initial)) {
+                    initial
+                } else {
+                    val recoveries = focusedAuthorRecoveries(service, image, selection)
+                    if (recoveries.isEmpty()) initial else mergeAuthorRecoveries(initial, recoveries)
+                }
             }
         }
     }
 
-    fun enrich(prompt: String): String =
-        withService { service ->
-            awaitResult(RequestKind.TEXT) { callback -> service.generate(prompt, callback) }
+    fun enrich(prompt: String, selection: ScanModelSelection): String = selected(selection) {
+        withService { service -> generateText(service, prompt, selection) }
+    }
+
+    internal fun generateText(
+        service: ILlmService,
+        prompt: String,
+        selection: ScanModelSelection,
+        timeoutSeconds: Long = TIMEOUT_SECONDS,
+    ): String =
+        selected(selection) {
+            when (val route = validate(service, selection, image = false)) {
+                ScanModelSelection.Route.Legacy ->
+                    awaitResult(service, RequestKind.TEXT) { callback -> service.generate(prompt, callback) }
+                is ScanModelSelection.Route.Explicit ->
+                    awaitStreaming(service, RequestKind.TEXT, timeoutSeconds) { requestId, callback ->
+                        service.generateStreaming(requestId, route.profileId, route.modelId, prompt, callback)
+                    }
+            }
         }
 
-    private fun generateWithImage(service: ILlmService, image: File, prompt: String): String =
-        ParcelFileDescriptor.open(image, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
-            awaitResult(RequestKind.IMAGE) { callback -> service.generateWithImage(prompt, descriptor, callback) }
-        }
-
-    private fun focusedAuthorRecoveries(service: ILlmService, image: File): List<String> {
-        val crops = createAuthorCrops(image)
-        if (crops.isEmpty()) {
-            return listOfNotNull(
-                runCatching { generateWithImage(service, image, authorRecoveryPrompt("gesamtes Cover")) }.getOrNull()
-            ).filter { it.isNotBlank() }
-        }
-
-        return try {
-            buildList {
-                val top = crops.firstOrNull { it.first == "oberer Coverbereich" }
-                if (top != null) {
-                    runCatching { generateWithImage(service, top.second, authorRecoveryPrompt(top.first)) }
-                        .getOrNull()?.takeIf { it.isNotBlank() }?.let(::add)
-                }
-                val bottom = crops.firstOrNull { it.first == "unterer Coverbereich" }
-                if (bottom != null) {
-                    runCatching { generateWithImage(service, bottom.second, authorRecoveryPrompt(bottom.first)) }
-                        .getOrNull()?.takeIf { it.isNotBlank() }?.let(::add)
+    internal fun generateWithImage(service: ILlmService, image: File, prompt: String, selection: ScanModelSelection): String =
+        selected(selection) {
+            val route = validate(service, selection, image = true)
+            ParcelFileDescriptor.open(image, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+                when (route) {
+                    ScanModelSelection.Route.Legacy ->
+                        awaitResult(service, RequestKind.IMAGE) { callback -> service.generateWithImage(prompt, descriptor, callback) }
+                    is ScanModelSelection.Route.Explicit ->
+                        awaitStreaming(service, RequestKind.IMAGE) { requestId, callback ->
+                            service.generateStreamingWithImage(requestId, route.profileId, route.modelId, prompt, descriptor, null, callback)
+                        }
                 }
             }
+        }
+
+    private fun focusedAuthorRecoveries(service: ILlmService, image: File, selection: ScanModelSelection): List<String> {
+        fun recover(file: File, region: String): String? =
+            runCatching { generateWithImage(service, file, authorRecoveryPrompt(region), selection) }
+                .getOrElse { if (it is SelectionFailure || it is InterruptedException) throw it else null }
+                ?.takeIf { it.isNotBlank() }
+
+        val crops = createAuthorCrops(image)
+        if (crops.isEmpty()) return listOfNotNull(recover(image, "gesamtes Cover"))
+        return try {
+            crops.mapNotNull { (region, file) -> recover(file, region) }
         } finally {
             crops.forEach { (_, file) -> file.delete() }
         }
@@ -183,6 +272,8 @@ internal object LocalBookInference {
         ).any(lower::contains)
     }
 
+    private class ServiceUnavailable(val code: String, message: String) : IllegalStateException(message)
+
     private fun <T> withService(block: (ILlmService) -> T): T {
         val context = checkNotNull(appContext) { "Android LLM Service context not initialized." }
         val latch = CountDownLatch(1)
@@ -194,28 +285,33 @@ internal object LocalBookInference {
                 serviceRef.set(ILlmService.Stub.asInterface(binder))
                 latch.countDown()
             }
-            override fun onServiceDisconnected(name: ComponentName?) = Unit
+            override fun onServiceDisconnected(name: ComponentName?) {
+                errorRef.set(ServiceUnavailable("SERVICE_ERROR", language("Android LLM Service wurde getrennt. Bitte erneut versuchen.", "Android LLM Service disconnected. Try again.")))
+                latch.countDown()
+            }
+            override fun onBindingDied(name: ComponentName?) = onServiceDisconnected(name)
             override fun onNullBinding(name: ComponentName?) {
-                errorRef.set(IllegalStateException("Android LLM Service returned null binding."))
+                errorRef.set(ServiceUnavailable("SERVICE_ERROR", "Android LLM Service returned null binding."))
                 latch.countDown()
             }
         }
         val intent = Intent("de.fgna.androidllmservice.BIND").apply {
             component = ComponentName("de.fgna.androidllmservice", "de.fgna.androidllmservice.LlmBinderService")
         }
-        check(context.bindService(intent, connection, Context.BIND_AUTO_CREATE)) {
-            "Android LLM Service ist nicht installiert oder nicht verfügbar."
+        if (!context.bindService(intent, connection, Context.BIND_AUTO_CREATE)) {
+            throw ServiceUnavailable("NO_SERVICE", language(
+                "Android LLM Service ist nicht installiert oder nicht verfügbar.",
+                "Android LLM Service is not installed or unavailable."
+            ))
         }
         try {
-            check(latch.await(15, TimeUnit.SECONDS)) {
-                "Zeitüberschreitung beim Verbinden mit Android LLM Service."
-            }
+            if (!latch.await(5, TimeUnit.SECONDS)) throw ServiceUnavailable("TIMEOUT", language(
+                "Zeitüberschreitung beim Verbinden mit Android LLM Service. Bitte erneut versuchen.",
+                "Connecting to Android LLM Service timed out. Try again."
+            ))
             errorRef.get()?.let { throw it }
             val service = checkNotNull(serviceRef.get()) {
                 "Android LLM Service konnte nicht verbunden werden."
-            }
-            check(service.isModelReady) {
-                "Im Android LLM Service ist kein Modell bereit. Bitte dort zuerst ein Modell auswählen oder importieren."
             }
             return block(service)
         } finally {
@@ -223,36 +319,113 @@ internal object LocalBookInference {
         }
     }
 
-    private fun awaitResult(kind: RequestKind, start: (ILlmCallback) -> Unit): String {
+    private fun awaitResult(service: ILlmService, kind: RequestKind, start: (ILlmCallback) -> Unit): String {
         val latch = CountDownLatch(1)
         val result = AtomicReference<String?>()
         val error = AtomicReference<Throwable?>()
-        start(object : ILlmCallback.Stub() {
-            override fun onSuccess(text: String?, initializationMillis: Long, generationMillis: Long, coldStart: Boolean) {
-                result.set(text.orEmpty())
-                latch.countDown()
-            }
-
-            override fun onError(code: String?, message: String?) {
-                error.set(IllegalStateException(serviceErrorMessage(kind, code, message)))
-                latch.countDown()
-            }
-        })
-        check(latch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-            if (kind == RequestKind.IMAGE) {
-                "Die Bildanalyse im Android LLM Service hat zu lange gedauert."
-            } else {
-                "Die LLM-Anfrage hat zu lange gedauert."
-            }
+        val binder = service.asBinder()
+        val death = IBinder.DeathRecipient {
+            error.set(IllegalStateException(language(
+                "Android LLM Service wurde beendet. Bitte erneut versuchen.",
+                "Android LLM Service stopped. Try again."
+            )))
+            latch.countDown()
         }
-        error.get()?.let { throw it }
-        return result.get().orEmpty().trim()
+        binder.linkToDeath(death, 0)
+        try {
+            start(object : ILlmCallback.Stub() {
+                override fun onSuccess(text: String?, initializationMillis: Long, generationMillis: Long, coldStart: Boolean) {
+                    result.set(text.orEmpty())
+                    latch.countDown()
+                }
+
+                override fun onError(code: String?, message: String?) {
+                    error.set(IllegalStateException(serviceErrorMessage(kind, code, message)))
+                    latch.countDown()
+                }
+            })
+            check(latch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                language(
+                    "Zeitüberschreitung bei der lokalen Inferenz. Bitte erneut versuchen.",
+                    "Local inference timed out. Try again."
+                )
+            }
+            error.get()?.let { throw it }
+            return result.get().orEmpty().trim()
+        } finally {
+            runCatching { binder.unlinkToDeath(death, 0) }
+        }
+    }
+
+    private fun awaitStreaming(
+        service: ILlmService,
+        kind: RequestKind,
+        timeoutSeconds: Long = TIMEOUT_SECONDS,
+        start: (String, ILlmStreamCallback) -> Unit,
+    ): String {
+        val requestId = UUID.randomUUID().toString()
+        val latch = CountDownLatch(1)
+        val result = AtomicReference<String?>()
+        val failure = AtomicReference<Throwable?>()
+        val binder = service.asBinder()
+        val death = IBinder.DeathRecipient {
+            failure.set(SelectionFailure(language(
+                "Android LLM Service wurde beendet. Bitte erneut versuchen.",
+                "Android LLM Service stopped. Try again."
+            )))
+            latch.countDown()
+        }
+        binder.linkToDeath(death, 0)
+        var completed = false
+        try {
+            start(requestId, object : ILlmStreamCallback.Stub() {
+                override fun onToken(delta: String?) = Unit
+                override fun onSuccess(text: String?, initializationMillis: Long, generationMillis: Long,
+                                       coldStart: Boolean, providerId: String?, modelName: String?) {
+                    result.set(text.orEmpty())
+                    latch.countDown()
+                }
+                override fun onError(code: String?, message: String?) {
+                    failure.set(SelectionFailure(serviceErrorMessage(kind, code, message)))
+                    latch.countDown()
+                }
+            })
+            if (!latch.await(timeoutSeconds, TimeUnit.SECONDS)) throw SelectionFailure(language(
+                "Zeitüberschreitung bei der lokalen Inferenz. Bitte erneut versuchen oder ein kleineres Modell wählen.",
+                "Local inference timed out. Try again or choose a smaller model."
+            ))
+            completed = true
+            failure.get()?.let { throw it }
+            return result.get().orEmpty().trim()
+        } finally {
+            if (!completed) runCatching { service.cancelRequest(requestId) }
+            runCatching { binder.unlinkToDeath(death, 0) }
+        }
     }
 
     private fun serviceErrorMessage(kind: RequestKind, code: String?, message: String?): String {
         val cleanCode = code.orEmpty().trim().uppercase(Locale.ROOT)
         val cleanMessage = message.orEmpty().trim()
         return when (cleanCode) {
+            "UNKNOWN_MODEL" -> language(
+                "Das ausgewählte Modell ist nicht verfügbar. Bitte in den Einstellungen ein Modell auswählen.",
+                "The selected model is unavailable. Choose a model in Settings."
+            )
+            "PROVIDER_NOT_READY" -> language(
+                "Das lokale Modell ist nicht bereit. Bitte Android LLM Service prüfen und erneut versuchen.",
+                "The local model is not ready. Check Android LLM Service and try again."
+            )
+            "MODEL_CAPABILITY_MISMATCH", "GENERATION_FAILURE" -> if (kind == RequestKind.IMAGE) language(
+                "Bildanalyse fehlgeschlagen. Bitte ein bildfähiges Modell wählen oder Android LLM Service prüfen.",
+                "Image analysis failed. Choose an image-capable model or check Android LLM Service."
+            ) else language(
+                "Textinferenz fehlgeschlagen. Bitte Android LLM Service prüfen.",
+                "Text inference failed. Check Android LLM Service."
+            )
+            "NOT_ENOUGH_MEMORY" -> language(
+                "Nicht genügend Speicher. Bitte ein kleineres Modell auswählen.",
+                "Not enough memory. Choose a smaller model."
+            )
             "MODEL_NOT_READY" ->
                 "Im Android LLM Service ist kein Modell bereit. Bitte dort zuerst ein Modell auswählen oder importieren."
             "INVALID_REQUEST" ->
