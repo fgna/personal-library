@@ -35,9 +35,11 @@ Use `books.example.json` in the repository root as a privacy-safe example of the
 
 The Android app includes a camera-based add-book workflow. Image identification and enrichment are delegated to the separate Android LLM Service through its Binder API.
 
-In Android Settings, under Android LLM Service, select **Book scan model**. The default option uses the service's active model as before. With service API 6 or newer, you can select any imported on-device model by its display name. Choose a model that supports images. Personal Library stores only its stable ID in app preferences and uses that selection for the entire scan, including author recovery and text enrichment. The catalog and the service's global model selection are unchanged.
+In Android Settings, under Android LLM Service, select **Book scan model**. The default option uses the service's active on-device model as before. With service API 6 or newer you can choose imported local models or authorized image-capable LAN/server profiles discovered using the same Binder profile list as LocalChat. Network profile choices show the destination of book photos and metadata.
 
-If a selected model is removed, update the selection in Settings. On older service versions, keep the service default or update Android LLM Service. Personal Library never substitutes a different model or a remote inference provider. It does not bundle model files, API keys or private model credentials.
+**Text enrichment** follows the scan model by default. You can explicitly choose another authorized text profile, including Pydantic AI and other agents. Agent profiles do not accept photographs; they are disabled for cover recognition and receive only text enrichment prompts with no tool capabilities. Stable profile IDs and local model IDs are stored in app preferences and snapshotted for the scan; the catalog and service's global choice remain unchanged.
+
+To see network profiles, open Android LLM Service from Settings and authorize Personal Library as a client. LocalChat's approval does not grant another app access. Removal, revocation and unsupported capabilities require an explicit new choice. No credentials, models or server configuration are copied into Personal Library, and there is no silent fallback.
 
 If the service is missing, cannot bind, has no ready model/provider, or lacks a required capability, the app surfaces an explicit error rather than silently falling back to another provider.
 

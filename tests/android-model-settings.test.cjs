@@ -40,18 +40,28 @@ function harness(shared, lang = 'en') {
       const status = shared.error || (shared.selected
         ? (shared.api < 6 ? 'OLD_API' : shared.models.some(m => m.id === shared.selected) ? 'READY' : 'MODEL_REMOVED')
         : (shared.defaultReady ? 'READY' : shared.models.length ? 'DEFAULT_NOT_READY' : 'NO_MODELS'));
-      return JSON.stringify({ ...shared, selectedId: shared.selected, status });
+      const scan = shared.selectedProfileId && shared.selectedProfileId !== 'on-device'
+        ? ((shared.profiles || []).some(p => p.id === shared.selectedProfileId) ? 'READY' : 'PROFILE_REMOVED')
+        : status;
+      return JSON.stringify({ ...shared, selectedId: shared.selected, status: scan, scanStatus: scan });
     },
     setLlmModelId: id => {
       if (shared.failSave) return false;
       shared.selected = id;
+      shared.selectedProfileId = 'on-device';
       return true;
-    }
+    },
+    setLlmScanProfile: id => {
+      shared.selected = '';
+      shared.selectedProfileId = id;
+      return true;
+    },
+    setLlmTextProfile: id => { shared.selectedTextProfileId = id; return true; }
   };
   const window = { AndroidBookSource: native, LIB_CONFIG: { lang } };
   vm.runInNewContext(source, { window, document, console, MutationObserver: class { observe() {} } });
   return { open: () => window.__openAndroidSettings(), close: () => elements.get('android-settings-overlay').remove(),
-    select: () => elements.get('android-scan-model'), status: () => elements.get('android-model-status').textContent };
+    select: () => elements.get('android-scan-model'), textSelect: () => elements.get('android-text-profile'), status: () => elements.get('android-model-status').textContent };
 }
 const service = () => ({ selected: '', api: 6, defaultReady: true, activeName: 'Default', reads: 0,
   models: [{ id: 'm1', name: 'Gemma vision' }, { id: 'm2', name: '<Renamable & model>' }] });
@@ -145,4 +155,40 @@ test('no imported models and failed preference write are actionable', () => {
   assert.equal(ui.select().value, '');
   assert.equal(shared.selected, '');
   assert.match(ui.status(), /Could not save/);
+});
+
+
+test('LAN and agent profiles render from the service, with capability and destination', () => {
+  const shared = service();
+  shared.profiles = [
+    { id: 'on-device', label: 'On-device', ready: true, supportsImage: true },
+    { id: 'lan-abc', label: 'LAN', modelName: 'Qwen', server: 'Home server', ready: true, supportsImage: true },
+    { id: 'agent-xyz', label: 'Pydantic AI', server: 'Agent-Server', ready: true, type: 'agent', supportsImage: false },
+    { id: 'text-only', label: 'Text model', ready: true, supportsImage: false }
+  ];
+  const ui = harness(shared);
+  ui.open();
+  const lan = ui.select().children.find(o => o.value === 'profile:lan-abc');
+  assert.equal(lan.disabled, false);
+  assert.match(lan.textContent, /LAN · Qwen · Sends photos and metadata to Home server/);
+  const agent = ui.select().children.find(o => o.value === 'profile:agent-xyz');
+  assert.equal(agent.disabled, true);
+  assert.match(agent.textContent, /Pydantic AI/);
+  assert.equal(ui.textSelect().children.find(o => o.value === 'agent-xyz').disabled, false);
+  ui.select().value = 'profile:lan-abc';
+  ui.select().onchange();
+  ui.textSelect().value = 'agent-xyz';
+  ui.textSelect().onchange();
+  assert.equal(shared.selectedProfileId, 'lan-abc');
+  assert.equal(shared.selectedTextProfileId, 'agent-xyz');
+  const reopened = harness(shared);
+  reopened.open();
+  assert.equal(reopened.select().value, 'profile:lan-abc');
+  assert.equal(reopened.textSelect().value, 'agent-xyz');
+  shared.profiles = [];
+  reopened.close();
+  reopened.open();
+  assert.equal(reopened.select().value, 'profile:lan-abc');
+  assert.equal(reopened.textSelect().value, 'agent-xyz');
+  assert.match(reopened.status(), /Profile unavailable/);
 });

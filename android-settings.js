@@ -79,7 +79,14 @@
       SERVICE_ERROR: 'Android LLM Service nicht erreichbar. Bitte erneut versuchen.',
       TIMEOUT: 'Verbindung zu Android LLM Service dauert zu lange. Bitte erneut versuchen.',
       update: 'Für die Modellauswahl bei Buchscans ist Android LLM Service API 6 erforderlich.',
-      setup: 'Android LLM Service installieren / aktualisieren', saveError: 'Modellauswahl konnte nicht gespeichert werden.'
+      PROFILE_REMOVED: 'Profil nicht verfügbar. Freigabe im Android LLM Service prüfen.',
+      PROFILE_NOT_READY: 'Profil nicht bereit. Android LLM Service prüfen.',
+      IMAGE_UNSUPPORTED: 'Dieses Profil unterstützt keine Fotos.',
+      TEXT_UNSUPPORTED: 'Dieses Profil unterstützt keinen Text.',
+      text: 'Textanreicherung', follow: 'Scan-Modell verwenden', phone: 'Auf diesem Handy',
+      sendImage: 'Fotos und Metadaten an', sendText: 'Text an', noImage: 'Nur Text', notReady: 'Nicht bereit',
+      authorize: 'Serverprofile in Android LLM Service für Personal Library freigeben.',
+      setup: 'Android LLM Service öffnen', saveError: 'Modellauswahl konnte nicht gespeichert werden.'
     } : {
       model: 'Book scan model', default: 'Use service default', missing: 'Unavailable model',
       READY: 'Model ready', OLD_API: 'Update Android LLM Service or choose the service default.',
@@ -90,44 +97,94 @@
       SERVICE_ERROR: 'Android LLM Service unavailable. Try again.',
       TIMEOUT: 'Connecting to Android LLM Service timed out. Try again.',
       update: 'Book scan model selection requires Android LLM Service API 6.',
-      setup: 'Install / update Android LLM Service', saveError: 'Could not save model selection.'
+      PROFILE_REMOVED: 'Profile unavailable. Check authorization in Android LLM Service.',
+      PROFILE_NOT_READY: 'Profile not ready. Check Android LLM Service.',
+      IMAGE_UNSUPPORTED: 'This profile does not support photos.',
+      TEXT_UNSUPPORTED: 'This profile does not support text.',
+      text: 'Text enrichment', follow: 'Use scan model', phone: 'On this phone',
+      sendImage: 'Sends photos and metadata to', sendText: 'Sends text to', noImage: 'Text only', notReady: 'Not ready',
+      authorize: 'Authorize Personal Library in Android LLM Service to see server profiles.',
+      setup: 'Open Android LLM Service', saveError: 'Could not save model selection.'
     };
   }
 
   function renderModelSettings(sheet, service) {
     const L = modelLabels();
     const select = sheet.querySelector('#android-scan-model');
+    const textSelect = sheet.querySelector('#android-text-profile');
     const status = sheet.querySelector('#android-model-status');
+    const textStatus = sheet.querySelector('#android-text-status');
     const setup = sheet.querySelector('#android-model-setup');
-    const selected = service.selectedId || '';
+    const local = 'on-device';
+    const selectedProfile = service.selectedProfileId || local;
+    const selected = selectedProfile === local ? (service.selectedId || '') : 'profile:' + selectedProfile;
+    const selectedText = service.selectedTextProfileId || '';
     const models = Array.isArray(service.models) ? service.models.filter(m => typeof m.id === 'string' && m.id) : [];
-    const option = (id, name, disabled = false) => {
+    const profiles = Array.isArray(service.profiles) ? service.profiles.filter(p => typeof p.id === 'string' && p.id) : [];
+    const network = profiles.filter(p => p.id !== local);
+    const isAgent = p => p.type === 'agent' || p.id === 'agent';
+    const profileName = (p, image) => {
+      const destination = p.server || p.label || p.id;
+      const name = p.label || p.id;
+      return name + (p.modelName ? ' · ' + p.modelName : '') + ' · ' +
+        (image ? L.sendImage : L.sendText) + ' ' + destination + (!p.ready ? ' · ' + L.notReady : '');
+    };
+    const option = (control, id, name, disabled = false) => {
       const row = document.createElement('option');
       row.value = id;
       row.textContent = name;
       row.disabled = disabled;
-      select.appendChild(row);
+      control.appendChild(row);
     };
     select.textContent = '';
-    option('', L.default);
-    for (const model of models) option(model.id, model.name || model.id, service.api < 6);
-    if (selected && !models.some(m => m.id === selected)) option(selected, L.missing, true);
+    option(select, '', L.default);
+    for (const model of models) option(select, model.id, model.name || model.id, service.api < 6);
+    for (const p of network) {
+      const image = !isAgent(p) && p.supportsImage === true && p.supportsText !== false;
+      option(select, 'profile:' + p.id, profileName(p, image) + (image ? '' : ' · ' + L.noImage),
+        service.api < 6 || !image || !p.ready);
+    }
+    if (selected && !Array.from(select.children).some(o => o.value === selected)) option(select, selected, L.missing, true);
     select.value = selected;
-    const name = selected ? models.find(m => m.id === selected)?.name : service.activeName;
-    let message = L[service.status] || L.SERVICE_ERROR;
-    if (service.status === 'READY' && name) message += ' · ' + name;
-    if (service.api != null && service.api < 6 && service.status !== 'OLD_API') message += ' ' + L.update;
+    textSelect.textContent = '';
+    option(textSelect, '', L.follow);
+    option(textSelect, local, L.phone + (service.activeName ? ' · ' + service.activeName : ''));
+    for (const p of network) option(textSelect, p.id, profileName(p, false),
+      !p.ready || p.supportsText === false || service.api < (isAgent(p) ? 3 : 2));
+    if (selectedText && !Array.from(textSelect.children).some(o => o.value === selectedText))
+      option(textSelect, selectedText, L.missing, true);
+    textSelect.value = selectedText;
+    const name = selectedProfile === local
+      ? (selected ? models.find(m => m.id === selected)?.name : service.activeName)
+      : network.find(p => p.id === selectedProfile)?.label;
+    const scanState = service.scanStatus || service.status;
+    let message = L[scanState] || L.SERVICE_ERROR;
+    if (scanState === 'READY' && name) message += ' · ' + name;
+    if (service.api != null && service.api < 6 && scanState !== 'OLD_API') message += ' ' + L.update;
     status.textContent = message;
-    setup.hidden = !['NO_SERVICE', 'OLD_API', 'SERVICE_ERROR', 'TIMEOUT'].includes(service.status) &&
-      !(service.api != null && service.api < 6);
+    textStatus.textContent = service.textStatus && service.textStatus !== 'READY'
+      ? (L[service.textStatus] || L.SERVICE_ERROR) : '';
+    if (network.length === 0) textStatus.textContent += (textStatus.textContent ? ' ' : '') + L.authorize;
+    setup.hidden = false;
     setup.onclick = () => native.openLlmServiceSetup();
     select.onchange = () => {
       try {
-        if (!native.setLlmModelId(select.value)) throw new Error(L.saveError);
+        const value = select.value;
+        const saved = value.startsWith('profile:') ? native.setLlmScanProfile(value.slice(8)) : native.setLlmModelId(value);
+        if (!saved) throw new Error(L.saveError);
         renderModelSettings(sheet, readServiceStatus());
       } catch (e) {
         select.value = selected;
         status.textContent = L.saveError;
+      }
+    };
+    textSelect.onchange = () => {
+      try {
+        if (!native.setLlmTextProfile(textSelect.value)) throw new Error(L.saveError);
+        renderModelSettings(sheet, readServiceStatus());
+      } catch (e) {
+        textSelect.value = selectedText;
+        textStatus.textContent = L.saveError;
       }
     };
   }
@@ -159,6 +216,9 @@
         <label for="android-scan-model" style="font-family:var(--serif);font-size:15px">${modelLabels().model}</label>
         <select id="android-scan-model" style="display:block;width:100%;margin:8px 0;padding:10px;border:1px solid var(--rule);background:var(--paper);color:var(--ink);font:inherit"></select>
         <div id="android-model-status" role="status" style="font-family:var(--serif);font-size:14px;margin-bottom:8px"></div>
+        <label for="android-text-profile" style="font-family:var(--serif);font-size:15px">${modelLabels().text}</label>
+        <select id="android-text-profile" style="display:block;width:100%;margin:8px 0;padding:10px;border:1px solid var(--rule);background:var(--paper);color:var(--ink);font:inherit"></select>
+        <div id="android-text-status" role="status" style="font-family:var(--serif);font-size:14px;margin-bottom:8px"></div>
         <button id="android-model-setup" type="button" style="font-size:14px;color:var(--oxblood)">${modelLabels().setup}</button>
       </div>
     `;
