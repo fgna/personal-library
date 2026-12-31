@@ -4,6 +4,7 @@
 
   const native = window.AndroidBookSource;
   let retryState = null;
+  window.__resetBookMetadataRetries = () => { retryState = null; };
 
   function decodePayload(base64) {
     const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
@@ -68,6 +69,17 @@
     return null;
   }
 
+  function safeDiagnostic(value) {
+    const text = String(value || 'unknown');
+    // Transport exceptions can contain book-query URLs. Only display fixed status text.
+    if (/^(?:fallback |rich )?match(?: |$)/.test(text)) return 'match';
+    if (new Set(['unknown', 'no match', 'no match after normalized fallback',
+      'no matching book with description', 'no matching book article', 'no richer matching work',
+      'not needed', 'skipped: Open Library description available', 'skipped: no sourced description',
+      'generated from sourced description', 'not generated', 'vorhanden', 'fehlt']).has(text)) return text;
+    return german() ? 'Abfrage fehlgeschlagen. Verbindung prüfen und erneut versuchen.' : 'Lookup failed. Check connection and try again.';
+  }
+
   function diagnosticLines(result) {
     const d = (result && result._metadata_diagnostics) || {};
     return [
@@ -79,7 +91,7 @@
       ['Wikipedia', d.wikipedia],
       ['Beschreibung', String(result && result.summary || '').trim() ? 'vorhanden' : 'fehlt'],
       ['Hauptthese', d.main_idea]
-    ].map(([label, value]) => `${label}: ${String(value || 'unknown')}`);
+    ].map(([label, value]) => `${label}: ${safeDiagnostic(value)}`);
   }
 
   function showDiagnostics(result) {
@@ -130,7 +142,8 @@
   function wrap(name, allowRetry) {
     const original = window[name];
     if (typeof original !== 'function') return;
-    window[name] = function (base64, error) {
+    window[name] = function (base64, error, id) {
+      if (!window.__acceptBookScan(id)) return;
       if (!error && base64) {
         try {
           const result = decodePayload(base64);
@@ -141,7 +154,7 @@
                 native.enrichBookMetadata(retry.title, retry.author);
                 return;
               } catch (e) {
-                console.error('Metadata title-variant retry failed', e);
+                console.error('Metadata title-variant retry failed');
                 retryState = null;
               }
             }
@@ -149,7 +162,7 @@
           showDiagnostics(result);
         } catch (e) {
           retryState = null;
-          console.error('Metadata diagnostic decode failed', e);
+          console.error('Metadata diagnostic decode failed');
         }
       } else {
         retryState = null;

@@ -1,5 +1,6 @@
 package de.fgna.library
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
@@ -37,7 +38,7 @@ internal object ScannedMetadataPostProcessor {
             sourceText = sourcedSummary,
             allowedGenres = allowedGenres,
             selection = selection,
-        ) ?: return result
+        )
 
         val germanSummary = localized.optString("summary", "").trim()
         val mainIdea = normalizeMainIdea(localized.optString("main_idea", ""))
@@ -89,7 +90,7 @@ internal object ScannedMetadataPostProcessor {
         sourceText: String,
         allowedGenres: List<String>,
         selection: ScanModelSelection,
-    ): JSONObject? {
+    ): JSONObject {
         val prompt = """
             Arbeite ausschließlich mit der folgenden verifizierten Quellenbeschreibung eines Buches.
             Erfinde keine Fakten und ergänze kein Weltwissen.
@@ -126,9 +127,16 @@ internal object ScannedMetadataPostProcessor {
                 .trim()
             val start = raw.indexOf('{')
             val end = raw.lastIndexOf('}')
-            if (start < 0 || end <= start) return@runCatching null
-            JSONObject(raw.substring(start, end + 1))
-        }.getOrElse { if (it is LocalBookInference.SelectionFailure || it is InterruptedException) throw it else null }
+            if (start < 0 || end <= start) throw LocalBookInference.invalidResult()
+            JSONObject(raw.substring(start, end + 1)).also {
+                if (it.opt("summary") !is String || it.opt("main_idea") !is String || it.opt("genres") !is JSONArray) {
+                    throw LocalBookInference.invalidResult()
+                }
+            }
+        }.getOrElse {
+            if (it is LocalBookInference.SelectionFailure || it is InterruptedException) throw it
+            throw LocalBookInference.invalidResult()
+        }
     }
 
     private fun normalizeLanguage(value: String): String = when (value.trim().lowercase(Locale.ROOT)) {

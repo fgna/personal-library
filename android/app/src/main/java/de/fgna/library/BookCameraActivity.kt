@@ -84,7 +84,7 @@ class BookCameraActivity : ComponentActivity() {
         val cancel = Button(this).apply {
             text = "Abbrechen"
             setOnClickListener {
-                setResult(Activity.RESULT_CANCELED, Intent().putExtra(EXTRA_ERROR, "Kameraaufnahme abgebrochen."))
+                setResult(Activity.RESULT_CANCELED, Intent().putExtra(EXTRA_CANCELLED, true))
                 finish()
             }
         }
@@ -162,6 +162,7 @@ class BookCameraActivity : ComponentActivity() {
             ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                    if (isFinishing || isDestroyed) { output.delete(); return }
                     if (!output.isFile || output.length() <= 0L) {
                         fail("Die Kamera hat kein Bild gespeichert.")
                         return
@@ -184,6 +185,7 @@ class BookCameraActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_OUTPUT_PATH = "book_camera_output_path"
+        const val EXTRA_CANCELLED = "book_camera_cancelled"
         const val EXTRA_ERROR = "book_camera_error"
     }
 }
