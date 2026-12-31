@@ -21,6 +21,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 internal object LocalBookInference {
@@ -38,6 +39,11 @@ internal object LocalBookInference {
                 ?.getString("ui_language", "") == "de") de else en
 
     internal class SelectionFailure(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
+    internal fun invalidResult() = SelectionFailure(language(
+        "Das Modell hat ein ungültiges Ergebnis geliefert. Bitte erneut versuchen.",
+        "The model returned an invalid result. Try again."
+    ))
 
     private fun apiVersion(service: ILlmService): Int = try {
         service.apiVersion
@@ -125,20 +131,25 @@ internal object LocalBookInference {
         return route
     }
 
-    private fun <T> selected(selection: ScanModelSelection, block: () -> T): T = try {
+    private fun <T> selected(block: () -> T): T = try {
+        if (Thread.currentThread().isInterrupted) throw InterruptedException()
         block()
     } catch (error: Exception) {
-        if (!selection.explicit || error is SelectionFailure || error is InterruptedException) throw error
-        throw SelectionFailure(if (error is ServiceUnavailable) error.message.orEmpty() else language(
-            "Das ausgewählte Modell ist nicht verfügbar. Bitte Service und Einstellungen prüfen und erneut versuchen.",
-            "The selected model is unavailable. Check the service and Settings and try again."
-        ), error)
+        if (error is SelectionFailure || error is InterruptedException) throw error
+        throw SelectionFailure(when (error) {
+            is ServiceUnavailable -> error.message.orEmpty()
+            is SecurityException -> selectionError("PROVIDER_ACCESS_DENIED")
+            else -> language(
+                "Das ausgewählte Modell ist nicht verfügbar. Bitte Service und Einstellungen prüfen und erneut versuchen.",
+                "The selected model is unavailable. Check the service and Settings and try again."
+            )
+        }, error)
     }
 
     fun identify(imagePath: String, selection: ScanModelSelection): String {
         val image = File(imagePath)
         require(image.isFile && image.length() > 0L) { "Bilddatei fehlt." }
-        return selected(selection) {
+        return selected {
             withService { service ->
                 val initial = generateWithImage(service, image, identifyPrompt(), selection)
                 if (!needsAuthorRecovery(initial)) {
@@ -151,7 +162,7 @@ internal object LocalBookInference {
         }
     }
 
-    fun enrich(prompt: String, selection: ScanModelSelection): String = selected(selection) {
+    fun enrich(prompt: String, selection: ScanModelSelection): String = selected {
         withService { service -> generateText(service, prompt, selection) }
     }
 
@@ -161,7 +172,7 @@ internal object LocalBookInference {
         selection: ScanModelSelection,
         timeoutSeconds: Long = TIMEOUT_SECONDS,
     ): String =
-        selected(selection) {
+        selected {
             when (val route = validate(service, selection, image = false)) {
                 ScanModelSelection.Route.Legacy ->
                     awaitResult(service, RequestKind.TEXT) { callback -> service.generate(prompt, callback) }
@@ -177,7 +188,7 @@ internal object LocalBookInference {
         }
 
     internal fun generateWithImage(service: ILlmService, image: File, prompt: String, selection: ScanModelSelection): String =
-        selected(selection) {
+        selected {
             val route = validate(service, selection, image = true)
             ParcelFileDescriptor.open(image, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
                 when (route) {
@@ -314,6 +325,9 @@ internal object LocalBookInference {
         val latch = CountDownLatch(1)
         val serviceRef = AtomicReference<ILlmService?>()
         val errorRef = AtomicReference<Throwable?>()
+        val worker = Thread.currentThread()
+        val connectionLock = Any()
+        var closed = false
         lateinit var connection: ServiceConnection
         connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -321,8 +335,12 @@ internal object LocalBookInference {
                 latch.countDown()
             }
             override fun onServiceDisconnected(name: ComponentName?) {
-                errorRef.set(ServiceUnavailable("SERVICE_ERROR", language("Android LLM Service wurde getrennt. Bitte erneut versuchen.", "Android LLM Service disconnected. Try again.")))
-                latch.countDown()
+                synchronized(connectionLock) {
+                    if (closed) return
+                    errorRef.set(ServiceUnavailable("SERVICE_ERROR", language("Android LLM Service wurde getrennt. Bitte erneut versuchen.", "Android LLM Service disconnected. Try again.")))
+                    latch.countDown()
+                    if (serviceRef.get() != null) worker.interrupt()
+                }
             }
             override fun onBindingDied(name: ComponentName?) = onServiceDisconnected(name)
             override fun onNullBinding(name: ComponentName?) {
@@ -348,19 +366,30 @@ internal object LocalBookInference {
             val service = checkNotNull(serviceRef.get()) {
                 "Android LLM Service konnte nicht verbunden werden."
             }
-            return block(service)
+            val result = block(service)
+            errorRef.get()?.let { throw it }
+            return result
+        } catch (error: InterruptedException) {
+            throw (errorRef.get() ?: error)
         } finally {
+            synchronized(connectionLock) { closed = true }
             runCatching { context.unbindService(connection) }
+            errorRef.get()?.let {
+                Thread.interrupted()
+                throw it
+            }
         }
     }
 
     private fun awaitResult(service: ILlmService, kind: RequestKind, start: (ILlmCallback) -> Unit): String {
         val latch = CountDownLatch(1)
         val result = AtomicReference<String?>()
+        val settled = AtomicBoolean(false)
         val error = AtomicReference<Throwable?>()
         val binder = service.asBinder()
         val death = IBinder.DeathRecipient {
-            error.set(IllegalStateException(language(
+            if (!settled.compareAndSet(false, true)) return@DeathRecipient
+            error.set(SelectionFailure(language(
                 "Android LLM Service wurde beendet. Bitte erneut versuchen.",
                 "Android LLM Service stopped. Try again."
             )))
@@ -370,24 +399,30 @@ internal object LocalBookInference {
         try {
             start(object : ILlmCallback.Stub() {
                 override fun onSuccess(text: String?, initializationMillis: Long, generationMillis: Long, coldStart: Boolean) {
+                    if (!settled.compareAndSet(false, true)) return
                     result.set(text.orEmpty())
                     latch.countDown()
                 }
 
                 override fun onError(code: String?, message: String?) {
-                    error.set(IllegalStateException(serviceErrorMessage(kind, code, message)))
+                    if (!settled.compareAndSet(false, true)) return
+                    error.set(SelectionFailure(serviceErrorMessage(kind, code)))
                     latch.countDown()
                 }
             })
-            check(latch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                language(
-                    "Zeitüberschreitung bei der lokalen Inferenz. Bitte erneut versuchen.",
-                    "Local inference timed out. Try again."
-                )
-            }
+            if (!latch.await(TIMEOUT_SECONDS, TimeUnit.SECONDS)) throw SelectionFailure(language(
+                "Zeitüberschreitung bei der Inferenz. Bitte erneut versuchen.",
+                "Inference timed out. Try again."
+            ))
             error.get()?.let { throw it }
-            return result.get().orEmpty().trim()
+            return result.get().orEmpty().trim().also {
+                if (it.isBlank()) throw SelectionFailure(language(
+                    "Das Modell hat ein leeres Ergebnis geliefert. Bitte erneut versuchen.",
+                    "The model returned an empty result. Try again."
+                ))
+            }
         } finally {
+            settled.set(true)
             runCatching { binder.unlinkToDeath(death, 0) }
         }
     }
@@ -401,9 +436,11 @@ internal object LocalBookInference {
         val requestId = UUID.randomUUID().toString()
         val latch = CountDownLatch(1)
         val result = AtomicReference<String?>()
+        val settled = AtomicBoolean(false)
         val failure = AtomicReference<Throwable?>()
         val binder = service.asBinder()
         val death = IBinder.DeathRecipient {
+            if (!settled.compareAndSet(false, true)) return@DeathRecipient
             failure.set(SelectionFailure(language(
                 "Android LLM Service wurde beendet. Bitte erneut versuchen.",
                 "Android LLM Service stopped. Try again."
@@ -417,40 +454,50 @@ internal object LocalBookInference {
                 override fun onToken(delta: String?) = Unit
                 override fun onSuccess(text: String?, initializationMillis: Long, generationMillis: Long,
                                        coldStart: Boolean, providerId: String?, modelName: String?) {
+                    if (!settled.compareAndSet(false, true)) return
                     result.set(text.orEmpty())
                     latch.countDown()
                 }
                 override fun onError(code: String?, message: String?) {
-                    failure.set(SelectionFailure(serviceErrorMessage(kind, code, message)))
+                    if (!settled.compareAndSet(false, true)) return
+                    failure.set(SelectionFailure(serviceErrorMessage(kind, code)))
                     latch.countDown()
                 }
             })
             if (!latch.await(timeoutSeconds, TimeUnit.SECONDS)) throw SelectionFailure(language(
-                "Zeitüberschreitung bei der lokalen Inferenz. Bitte erneut versuchen oder ein kleineres Modell wählen.",
-                "Local inference timed out. Try again or choose a smaller model."
+                "Zeitüberschreitung bei der Inferenz. Bitte Android LLM Service prüfen und erneut versuchen.",
+                "Inference timed out. Check Android LLM Service and try again."
             ))
             completed = true
             failure.get()?.let { throw it }
-            return result.get().orEmpty().trim()
+            return result.get().orEmpty().trim().also {
+                if (it.isBlank()) throw SelectionFailure(language(
+                    "Das Modell hat ein leeres Ergebnis geliefert. Bitte erneut versuchen.",
+                    "The model returned an empty result. Try again."
+                ))
+            }
         } finally {
+            settled.set(true)
             if (!completed) runCatching { service.cancelRequest(requestId) }
             runCatching { binder.unlinkToDeath(death, 0) }
         }
     }
 
-    private fun serviceErrorMessage(kind: RequestKind, code: String?, message: String?): String {
+    private fun serviceErrorMessage(kind: RequestKind, code: String?): String {
         val cleanCode = code.orEmpty().trim().uppercase(Locale.ROOT)
-        val cleanMessage = message.orEmpty().trim()
         return when (cleanCode) {
-            "UNKNOWN_PROVIDER", "PROVIDER_ACCESS_DENIED" -> selectionError(cleanCode)
+            "UNKNOWN_PROVIDER", "PROVIDER_ACCESS_DENIED", "PERMISSION_DENIED", "ACCESS_DENIED" -> selectionError("PROVIDER_ACCESS_DENIED")
+            "TIMEOUT", "INFERENCE_TIMEOUT", "REQUEST_TIMEOUT" -> language(
+                "Zeitüberschreitung bei der Inferenz. Bitte Verbindung und Android LLM Service prüfen und erneut versuchen.",
+                "Inference timed out. Check your connection and Android LLM Service and try again.")
             "NETWORK_FAILURE" -> language("Server nicht erreichbar. Bitte Verbindung und Android LLM Service prüfen.", "Server unavailable. Check your connection and Android LLM Service.")
             "UNKNOWN_MODEL" -> language(
                 "Das ausgewählte Modell ist nicht verfügbar. Bitte in den Einstellungen ein Modell auswählen.",
                 "The selected model is unavailable. Choose a model in Settings."
             )
             "PROVIDER_NOT_READY" -> language(
-                "Das lokale Modell ist nicht bereit. Bitte Android LLM Service prüfen und erneut versuchen.",
-                "The local model is not ready. Check Android LLM Service and try again."
+                "Das ausgewählte Modell ist nicht bereit. Bitte Android LLM Service prüfen und erneut versuchen.",
+                "The selected model is not ready. Check Android LLM Service and try again."
             )
             "MODEL_CAPABILITY_MISMATCH", "GENERATION_FAILURE" -> if (kind == RequestKind.IMAGE) language(
                 "Bildanalyse fehlgeschlagen. Bitte ein bildfähiges Modell wählen oder Android LLM Service prüfen.",
@@ -465,21 +512,15 @@ internal object LocalBookInference {
             )
             "MODEL_NOT_READY" ->
                 "Im Android LLM Service ist kein Modell bereit. Bitte dort zuerst ein Modell auswählen oder importieren."
-            "INVALID_REQUEST" ->
-                "Ungültige Anfrage an Android LLM Service${detail(cleanMessage)}"
-            "INFERENCE_FAILED" -> if (kind == RequestKind.IMAGE) {
-                "Bildinferenz fehlgeschlagen. Das aktive Modell unterstützt möglicherweise keine Bildverarbeitung oder konnte diese Bildanfrage nicht ausführen${detail(cleanMessage)}"
-            } else {
-                "LLM-Inferenz fehlgeschlagen${detail(cleanMessage)}"
-            }
-            else -> {
-                val prefix = if (cleanCode.isBlank()) "Android LLM Service Fehler" else "Android LLM Service Fehler $cleanCode"
-                "$prefix${detail(cleanMessage)}"
-            }
+            // Service messages may contain URLs, credentials or model input. Never echo them.
+            "INVALID_REQUEST" -> language(
+                "Ungültige Anfrage. Bitte Android LLM Service aktualisieren und erneut versuchen.",
+                "Invalid request. Update Android LLM Service and try again.")
+            else -> language(
+                "Inferenz fehlgeschlagen. Bitte Android LLM Service und das ausgewählte Modell prüfen und erneut versuchen.",
+                "Inference failed. Check Android LLM Service and the selected model and try again.")
         }
     }
-
-    private fun detail(message: String): String = if (message.isBlank()) "." else ": $message"
 
     private fun identifyPrompt(): String = """
         Du liest ein Foto eines einzelnen physischen Buches oder Buchrückens.

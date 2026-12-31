@@ -20,7 +20,7 @@
       settings: 'Einstellungen', language: 'Sprache', source: 'Datenquelle', imported: 'Lokaler Katalog', remote: 'Remote-Synchronisation',
       importJson: 'JSON importieren', exportJson: 'JSON exportieren', useRemote: 'Remote-Daten wieder verwenden', close: 'Schließen',
       localAi: 'Android LLM Service', serviceReady: 'Modell bereit', serviceUnavailable: 'Service oder Modell nicht bereit',
-      scan: 'Buch fotografieren', openingCamera: 'Kamera wird geöffnet…', scanning: 'Buch wird lokal erkannt…', checking: 'Titel und Autor werden geprüft…', enriching: 'Metadaten werden ergänzt…',
+      scan: 'Buch fotografieren', openingCamera: 'Kamera wird geöffnet…', preparing: 'Foto wird vorbereitet…', scanning: 'Bucherkennung über das ausgewählte Modell…', checking: 'Titel und Autor werden geprüft…', enriching: 'Metadaten werden ergänzt…',
       identityReview: 'Buch identifizieren', identityHint: 'Titel oder Autor konnten nicht sicher bestätigt werden. Bitte prüfen oder korrigieren.', visibleNames: 'Auf dem Buch erkannte Namen', searchMetadata: 'Metadaten suchen',
       review: 'Erkanntes Buch prüfen', title: 'Titel', author: 'Autor', confidence: 'Sicherheit', add: 'Zur Bibliothek hinzufügen', addAnyway: 'Trotzdem hinzufügen', cancel: 'Abbrechen',
       metadata: 'Metadaten', genre: 'Genre', year: 'Erstveröffentlichung', languageValue: 'Sprache', originalLanguage: 'Originalsprache', series: 'Reihe', summary: 'Kurzbeschreibung', mainIdea: 'Kernidee', openLibrary: 'Open Library',
@@ -29,7 +29,7 @@
       settings: 'Settings', language: 'Language', source: 'Data source', imported: 'Local catalog', remote: 'Remote sync',
       importJson: 'Import JSON', exportJson: 'Export JSON', useRemote: 'Use remote data again', close: 'Close',
       localAi: 'Android LLM Service', serviceReady: 'Model ready', serviceUnavailable: 'Service or model not ready',
-      scan: 'Photograph book', openingCamera: 'Opening camera…', scanning: 'Recognizing book locally…', checking: 'Checking title and author…', enriching: 'Enriching metadata…',
+      scan: 'Photograph book', openingCamera: 'Opening camera…', preparing: 'Preparing photo…', scanning: 'Recognizing book via the selected model…', checking: 'Checking title and author…', enriching: 'Enriching metadata…',
       identityReview: 'Identify book', identityHint: 'Title or author could not be confirmed reliably. Please review or correct them.', visibleNames: 'Names recognized on the book', searchMetadata: 'Find metadata',
       review: 'Review recognized book', title: 'Title', author: 'Author', confidence: 'Confidence', add: 'Add to library', addAnyway: 'Add anyway', cancel: 'Cancel',
       metadata: 'Metadata', genre: 'Genre', year: 'First published', languageValue: 'Language', originalLanguage: 'Original language', series: 'Series', summary: 'Summary', mainIdea: 'Main idea', openLibrary: 'Open Library',
@@ -239,14 +239,74 @@
   window.__openAndroidSettings = openSettings;
   window.__readAndroidLlmStatus = readServiceStatus;
 
+  let scanActive = false;
+  let scanId = 0;
+  window.__acceptBookScan = id => id == null || (scanActive && id === scanId);
+  window.__bookScanIsActive = () => scanActive;
+
+  function cancelScan() {
+    scanActive = false;
+    window.__resetBookMetadataRetries?.();
+    native.cancelBookScan();
+    removeBusy();
+    document.getElementById('android-book-scan-error')?.remove();
+    document.getElementById('android-metadata-diagnostics')?.remove();
+  }
+  window.__cancelBookScan = cancelScan;
+
   function showBusy(text) {
+    scanActive = true;
+    document.getElementById('android-book-scan-error')?.remove();
     removeBusy();
     const busy = document.createElement('div');
     busy.id = 'android-book-busy';
     busy.style.cssText = 'position:fixed;inset:0;z-index:300;background:rgba(248,246,241,.94);display:grid;place-items:center;padding:30px;text-align:center;font-family:var(--serif);font-size:18px;color:var(--ink);';
-    busy.innerHTML = `<div><div style="font-family:var(--mono);font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3);margin-bottom:12px">Local AI</div>${escapeHtml(text)}</div>`;
+    busy.setAttribute('role', 'status');
+    busy.setAttribute('aria-live', 'polite');
+    busy.innerHTML = `<div><div style="font-family:var(--mono);font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-3);margin-bottom:12px">Android LLM Service</div>${escapeHtml(text)}<div class="boot-bar" style="margin:18px auto"></div><button id="android-scan-cancel" style="padding:16px">${labels().cancel}</button></div>`;
     document.body.appendChild(busy);
+    busy.querySelector('#android-scan-cancel').onclick = cancelScan;
   }
+
+  window.__bookScanFailed = function (error, canRetry) {
+    scanActive = false;
+    removeBusy();
+    document.getElementById('android-book-scan-error')?.remove();
+    const { sheet } = sheetBase('android-book-scan-error');
+    sheet.setAttribute('role', 'alert');
+    sheet.innerHTML = `<div style="font-size:20px;margin-bottom:16px">${isGerman() ? 'Buchscan fehlgeschlagen' : 'Book scan failed'}</div>
+      <div style="margin-bottom:16px">${escapeHtml(error)}</div>
+      ${canRetry ? `<button id="android-scan-retry" style="padding:16px;width:100%">${isGerman() ? 'Mit diesem Foto erneut versuchen' : 'Retry with this photo'}</button>` : ''}
+      <button id="android-scan-return" style="padding:16px;width:100%">${isGerman() ? 'Zurück zur Kamera' : 'Return to camera'}</button>
+      <button id="android-scan-error-cancel" style="padding:16px;width:100%">${labels().cancel}</button>`;
+    if (canRetry) sheet.querySelector('#android-scan-retry').onclick = () => {
+      showBusy(labels().preparing);
+      try { native.retryBookScan(); }
+      catch (_) { window.__bookScanFailed(isGerman() ? 'Bitte Android LLM Service prüfen und erneut versuchen.' : 'Check Android LLM Service and try again.', true); }
+    };
+    sheet.querySelector('#android-scan-return').onclick = () => {
+      cancelScan();
+      showBusy(labels().openingCamera);
+      try { native.captureBook(); }
+      catch (_) { window.__bookScanFailed(isGerman() ? 'Kamera konnte nicht geöffnet werden.' : 'Could not open camera.', false); }
+    };
+    sheet.querySelector('#android-scan-error-cancel').onclick = cancelScan;
+  };
+
+  // All result handlers use the same persistent error surface and scan ID guard.
+  window.__completeBookScan = function (base64, error, id, canRetry, review) {
+    if (!window.__acceptBookScan(id)) return;
+    if (error) { window.__bookScanFailed(error, canRetry); return; }
+    try {
+      const result = decodePayload(base64);
+      if (!result || typeof result.title !== 'string' || !result.title.trim()) throw new Error();
+      review(result);
+      scanActive = false;
+      removeBusy();
+    } catch (_) {
+      window.__bookScanFailed(isGerman() ? 'Das Modell hat kein gültiges Buchergebnis geliefert. Bitte erneut versuchen.' : 'The model returned no valid book result. Try again.', canRetry);
+    }
+  };
 
   function removeBusy() {
     const busy = document.getElementById('android-book-busy');
@@ -258,6 +318,7 @@
       event.preventDefault();
       event.stopPropagation();
     }
+    if (scanActive) return;
     const L = labels();
     const service = readServiceStatus();
     if (service.status !== 'READY') {
@@ -267,11 +328,8 @@
     showBusy(L.openingCamera);
     try {
       native.captureBook();
-      window.setTimeout(removeBusy, 1200);
     } catch (e) {
-      removeBusy();
-      console.error('Camera launch failed', e);
-      openSettings();
+      window.__bookScanFailed(isGerman() ? 'Kamera konnte nicht geöffnet werden.' : 'Could not open camera.', false);
     }
   }
 
@@ -303,8 +361,8 @@
     });
 
     const close = () => overlay.remove();
-    overlay.addEventListener('click', e => { if (e.target === overlay) close(); });
-    sheet.querySelector('#android-identity-cancel').onclick = close;
+    overlay.addEventListener('click', e => { if (e.target === overlay) { close(); cancelScan(); } });
+    sheet.querySelector('#android-identity-cancel').onclick = () => { close(); cancelScan(); };
     sheet.querySelector('#android-search-metadata').onclick = () => {
       const title = titleInput.value.trim();
       const author = authorInput.value.trim();
@@ -317,9 +375,7 @@
       try {
         native.enrichBookMetadata(title, author);
       } catch (e) {
-        removeBusy();
-        console.error(e);
-        alert(String(e));
+        window.__bookScanFailed(isGerman() ? 'Metadaten konnten nicht ergänzt werden. Bitte erneut versuchen.' : 'Could not enrich metadata. Try again.', true);
       }
     };
   }
@@ -359,8 +415,8 @@
     `;
 
     const close = () => overlay.remove();
-    overlay.addEventListener('click', e => { if (e.target === overlay) close(); });
-    sheet.querySelector('#android-book-cancel').onclick = close;
+    overlay.addEventListener('click', e => { if (e.target === overlay) { close(); cancelScan(); } });
+    sheet.querySelector('#android-book-cancel').onclick = () => { close(); cancelScan(); };
     const addButton = sheet.querySelector('#android-book-add');
     const duplicateBox = sheet.querySelector('#android-book-duplicate');
     let forceDuplicate = false;
@@ -394,31 +450,32 @@
     };
   }
 
-  window.__bookScanStatus = function (status) {
-    if (status === 'running') showBusy(labels().scanning);
-    if (status === 'checking') showBusy(labels().checking);
-    if (status === 'enriching') showBusy(labels().enriching);
+  window.__bookScanStatus = function (status, error, id) {
+    if (id != null) {
+      if (id < scanId || (id === scanId && !scanActive)) return;
+      if (id > scanId) {
+        if (status !== 'enriching') window.__resetBookMetadataRetries?.();
+        document.getElementById('android-book-review')?.remove();
+        document.getElementById('android-book-identity')?.remove();
+        document.getElementById('android-metadata-diagnostics')?.remove();
+      }
+      scanId = id;
+    }
+    if (status === 'cancelled') { scanActive = false; removeBusy(); return; }
+    const text = status === 'preparing' ? labels().preparing
+      : status === 'opening' ? labels().openingCamera
+      : status === 'checking' || status === 'enriching' ? labels().enriching : labels().scanning;
+    showBusy(text);
   };
 
-  window.__bookIdentityResult = function (base64, error) {
-    removeBusy();
-    if (error) { console.error(error); alert(error); return; }
-    try { openIdentityReview(decodePayload(base64)); }
-    catch (e) { console.error(e); alert(String(e)); }
+  window.__bookIdentityResult = function (base64, error, id, canRetry) {
+    window.__completeBookScan(base64, error, id, canRetry, openIdentityReview);
   };
-
-  window.__bookMetadataResult = function (base64, error) {
-    removeBusy();
-    if (error) { console.error(error); alert(error); return; }
-    try { openReview(decodePayload(base64)); }
-    catch (e) { console.error(e); alert(String(e)); }
+  window.__bookMetadataResult = function (base64, error, id, canRetry) {
+    window.__completeBookScan(base64, error, id, canRetry, openReview);
   };
-
-  window.__bookScanResult = function (base64, error) {
-    removeBusy();
-    if (error) { console.error(error); alert(error); return; }
-    try { openReview(decodePayload(base64)); }
-    catch (e) { console.error(e); alert(String(e)); }
+  window.__bookScanResult = function (base64, error, id, canRetry) {
+    window.__completeBookScan(base64, error, id, canRetry, openReview);
   };
 
   function attachButtons() {

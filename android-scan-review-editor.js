@@ -303,8 +303,8 @@
     `;
 
     const close = () => overlay.remove();
-    overlay.addEventListener('click', e => { if (e.target === overlay) close(); });
-    sheet.querySelector('#scan-edit-cancel').onclick = close;
+    overlay.addEventListener('click', e => { if (e.target === overlay) { close(); window.__cancelBookScan(); } });
+    sheet.querySelector('#scan-edit-cancel').onclick = () => { close(); window.__cancelBookScan(); };
     const addButton = sheet.querySelector('#scan-edit-add');
     const errorBox = sheet.querySelector('#scan-edit-error');
 
@@ -366,19 +366,11 @@
     };
   }
 
-  window.__bookMetadataResult = function (base64, error) {
-    const busy = document.getElementById('android-book-busy');
-    if (busy) busy.remove();
-    if (error) { alert(error); return; }
-    try { openEditableReview(decodePayload(base64)); }
-    catch (e) { console.error(e); alert(String(e)); }
+  window.__bookMetadataResult = function (base64, error, id, canRetry) {
+    window.__completeBookScan(base64, error, id, canRetry, openEditableReview);
   };
 
-  window.__bookScanResult = function (base64, error) {
-    const busy = document.getElementById('android-book-busy');
-    if (busy) busy.remove();
-    if (error) { alert(error); return; }
-    try { openEditableReview(decodePayload(base64)); }
-    catch (e) { console.error(e); alert(String(e)); }
+  window.__bookScanResult = function (base64, error, id, canRetry) {
+    window.__completeBookScan(base64, error, id, canRetry, openEditableReview);
   };
 })();

@@ -43,7 +43,11 @@ To see network profiles, open Android LLM Service from Settings and authorize Pe
 
 If the service is missing, cannot bind, has no ready model/provider, or lacks a required capability, the app surfaces an explicit error rather than silently falling back to another provider.
 
-Focused verification: from the repository root, run `node --test tests/android-model-settings.test.cjs`. With the Android SDK installed, run `cd android && ./gradlew testDebugUnitTest assembleDebug`. The mocked Binder routing and preference tests use `./gradlew connectedDebugAndroidTest` on an isolated emulator or test device.
+After capture, an in-context indicator remains visible through photo preparation, recognition via the selected model, and metadata enrichment. It ends at the editable review, cancellation, or a persistent error with retry/return-to-camera actions. Retry keeps the captured photo in private app cache and uses the same snapshotted selection; it never switches providers. Cancel or confirm the review before starting another scan. Cancelling, replacing the photo, or saving removes the retained capture. If Android recreates the activity during processing, an explicit interrupted-scan error lets you retry the retained photo. Each inference has a three-minute deadline; the entire recognition/enrichment attempt has a ten-minute deadline. No book is added until review confirmation.
+
+Service errors use safe, actionable messages without raw server responses, credentials or photo data. Metadata diagnostics show fixed status text instead of raw exception/query URLs.
+
+Device-free regression tests require Node.js as well as the Android SDK and JDK; Gradle runs the packaged JavaScript UI tests alongside the JVM tests. Focused verification: from the repository root, run `node --test tests/android-model-settings.test.cjs tests/android-scan-lifecycle.test.cjs`. The delayed Binder and activity lifecycle regressions run without a device using `cd android && ./gradlew testDebugUnitTest --tests de.fgna.library.ScanInferenceTest --tests de.fgna.library.MainScanLifecycleTest --tests de.fgna.library.ScanModelSelectionTest assembleDebug`. With the Android SDK installed, run `cd android && ./gradlew testDebugUnitTest assembleDebug`. The mocked Binder routing and preference tests use `./gradlew connectedDebugAndroidTest` on an isolated emulator or test device.
 
 ## Local backup
 

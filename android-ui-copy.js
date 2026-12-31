@@ -66,13 +66,15 @@
     sheet.querySelector('#android-scan-source-cancel').onclick = close;
     sheet.querySelector('#android-scan-camera').onclick = () => {
       close();
+      window.__bookScanStatus('opening');
       try { window.AndroidBookSource.captureBook(); }
-      catch (e) { console.error('Camera launch failed', e); }
+      catch (_) { window.__bookScanFailed(de ? 'Kamera konnte nicht geöffnet werden.' : 'Could not open camera.', false); }
     };
     sheet.querySelector('#android-scan-existing-photo').onclick = () => {
       close();
+      window.__bookScanStatus('preparing');
       try { window.AndroidBookSource.chooseBookPhoto(); }
-      catch (e) { console.error('Photo picker launch failed', e); }
+      catch (_) { window.__bookScanFailed(de ? 'Foto konnte nicht geöffnet werden.' : 'Could not open photo.', false); }
     };
   }
 
@@ -95,7 +97,7 @@
   }
 
   window.__bookPhotoSelectionCancelled = function () {
-    document.getElementById('android-book-busy')?.remove();
+    window.__bookScanStatus('cancelled');
   };
 
   document.addEventListener('click', event => {
@@ -103,6 +105,7 @@
     if (scan) {
       event.preventDefault();
       event.stopImmediatePropagation();
+      if (window.__bookScanIsActive()) return;
       const service = window.__readAndroidLlmStatus();
       if (service.status !== 'READY') {
         window.__openAndroidSettings(service);

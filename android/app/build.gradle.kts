@@ -19,6 +19,10 @@ android {
         buildConfigField("String", "BOOKS_URL", "\"${booksUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
     }
 
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
+
     buildFeatures {
         buildConfig = true
         aidl = true
@@ -62,8 +66,17 @@ android {
     tasks.named("preBuild").configure { dependsOn(syncWebAssets) }
 }
 
+// Robolectric does not execute WebView JavaScript. Exercise the packaged UI handlers with Node
+// as part of the same device-free Android unit-test command.
+val testScanWebUi by tasks.registering(Exec::class) {
+    workingDir(rootProject.projectDir.parentFile)
+    commandLine("node", "--test", "tests/android-scan-lifecycle.test.cjs", "tests/android-model-settings.test.cjs")
+}
+tasks.withType<Test>().configureEach { dependsOn(testScanWebUi) }
+
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test:runner:1.6.1")
     implementation("androidx.core:core-ktx:1.13.1")
