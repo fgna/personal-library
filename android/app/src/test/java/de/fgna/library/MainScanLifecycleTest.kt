@@ -95,7 +95,10 @@ class MainScanLifecycleTest {
         bridge.captureBook()
         val request = shadowOf(activity).nextStartedActivityForResult
         val file = File(request.intent.getStringExtra(BookCameraActivity.EXTRA_OUTPUT_PATH)!!)
-        file.writeText("synthetic image")
+        val bitmap = android.graphics.Bitmap.createBitmap(64, 96, android.graphics.Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(android.graphics.Color.RED)
+        file.outputStream().use { assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, it)) }
+        bitmap.recycle()
         shadowOf(activity).receiveResult(request.intent, Activity.RESULT_OK, Intent())
         await { callbacks.isNotEmpty() }
         return file

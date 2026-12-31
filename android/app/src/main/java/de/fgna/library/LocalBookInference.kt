@@ -6,6 +6,10 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.os.IBinder
 import android.os.RemoteException
 import android.os.DeadObjectException
@@ -187,21 +191,77 @@ internal object LocalBookInference {
             }
         }
 
-    internal fun generateWithImage(service: ILlmService, image: File, prompt: String, selection: ScanModelSelection): String =
+    internal fun generateWithImage(
+        service: ILlmService, image: File, prompt: String, selection: ScanModelSelection,
+        timeoutSeconds: Long = TIMEOUT_SECONDS,
+    ): String =
         selected {
             val route = validate(service, selection, image = true)
-            ParcelFileDescriptor.open(image, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
-                when (route) {
-                    is ScanModelSelection.Route.Agent -> throw SelectionFailure(selectionError("IMAGE_UNSUPPORTED"))
-                    ScanModelSelection.Route.Legacy ->
-                        awaitResult(service, RequestKind.IMAGE) { callback -> service.generateWithImage(prompt, descriptor, callback) }
-                    is ScanModelSelection.Route.Explicit ->
-                        awaitStreaming(service, RequestKind.IMAGE) { requestId, callback ->
-                            service.generateStreamingWithImage(requestId, route.profileId, route.modelId, prompt, descriptor, null, callback)
-                        }
+            // LocalChat also sends a bounded, upright JPEG. Keep original bytes for local models.
+            val payload = if (route is ScanModelSelection.Route.Explicit && route.profileId != ScanModelSelection.PROFILE)
+                lanImage(image) else image
+            try {
+                if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                ParcelFileDescriptor.open(payload, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+                    when (route) {
+                        is ScanModelSelection.Route.Agent -> throw SelectionFailure(selectionError("IMAGE_UNSUPPORTED"))
+                        ScanModelSelection.Route.Legacy ->
+                            awaitResult(service, RequestKind.IMAGE) { callback -> service.generateWithImage(prompt, descriptor, callback) }
+                        is ScanModelSelection.Route.Explicit ->
+                            awaitStreaming(service, RequestKind.IMAGE, timeoutSeconds) { requestId, callback ->
+                                service.generateStreamingWithImage(requestId, route.profileId, route.modelId, prompt, descriptor, null, callback)
+                            }
+                    }
                 }
+            } finally {
+                if (payload != image) payload.delete()
             }
         }
+
+    @android.annotation.SuppressLint("ExifInterface")
+    private fun lanImage(image: File): File {
+        val maxEdge = 1536
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(image.path, options)
+        val unreadable = language("Das Foto kann nicht gelesen werden. Bitte erneut aufnehmen.", "The photo cannot be read. Take another photo.")
+        if (options.outWidth <= 0 || options.outHeight <= 0) throw SelectionFailure(unreadable)
+        options.inJustDecodeBounds = false
+        options.inSampleSize = 1
+        while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > maxEdge * 2) options.inSampleSize *= 2
+        val decoded = BitmapFactory.decodeFile(image.path, options) ?: throw SelectionFailure(unreadable)
+        var upright: Bitmap? = null
+        var jpeg: Bitmap? = null
+        var file: File? = null
+        try {
+            val orientation = runCatching { ExifInterface(image.path).getAttributeInt(ExifInterface.TAG_ORIENTATION, 1) }.getOrDefault(1)
+            val transform = Matrix()
+            val rotation = when (orientation) { 3, 4 -> 180f; 5, 6 -> 90f; 7, 8 -> 270f; else -> 0f }
+            transform.setRotate(rotation)
+            if (orientation in listOf(2, 4, 5, 7)) transform.postScale(-1f, 1f)
+            val scale = minOf(1f, maxEdge.toFloat() / maxOf(decoded.width, decoded.height))
+            transform.postScale(scale, scale)
+            upright = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, transform, true)
+            jpeg = Bitmap.createBitmap(upright.width, upright.height, Bitmap.Config.ARGB_8888)
+            Canvas(jpeg).apply {
+                drawColor(Color.WHITE)
+                drawBitmap(upright, 0f, 0f, null)
+            }
+            file = File.createTempFile("book-lan-", ".jpg", checkNotNull(appContext).cacheDir)
+            file.outputStream().use { check(jpeg.compress(Bitmap.CompressFormat.JPEG, 85, it)) }
+            ExifInterface(file.path).apply {
+                setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+                saveAttributes()
+            }
+            return file
+        } catch (error: Exception) {
+            file?.delete()
+            throw error
+        } finally {
+            jpeg?.recycle()
+            if (upright !== decoded) upright?.recycle()
+            decoded.recycle()
+        }
+    }
 
     private fun focusedAuthorRecoveries(service: ILlmService, image: File, selection: ScanModelSelection): List<String> {
         fun recover(file: File, region: String): String? =
@@ -406,7 +466,7 @@ internal object LocalBookInference {
 
                 override fun onError(code: String?, message: String?) {
                     if (!settled.compareAndSet(false, true)) return
-                    error.set(SelectionFailure(serviceErrorMessage(kind, code)))
+                    error.set(SelectionFailure(serviceErrorMessage(kind, code, message)))
                     latch.countDown()
                 }
             })
@@ -460,7 +520,7 @@ internal object LocalBookInference {
                 }
                 override fun onError(code: String?, message: String?) {
                     if (!settled.compareAndSet(false, true)) return
-                    failure.set(SelectionFailure(serviceErrorMessage(kind, code)))
+                    failure.set(SelectionFailure(serviceErrorMessage(kind, code, message)))
                     latch.countDown()
                 }
             })
@@ -483,14 +543,35 @@ internal object LocalBookInference {
         }
     }
 
-    private fun serviceErrorMessage(kind: RequestKind, code: String?): String {
+    private fun serviceErrorMessage(kind: RequestKind, code: String?, message: String?): String {
+        // Match only the service's known diagnostic formats, never display arbitrary server text.
+        val http = Regex("LAN provider returned HTTP ([1-5][0-9]{2}) after [0-9]{1,12} ms")
+            .matchEntire(message.orEmpty())?.groupValues?.get(1)
+        val network = Regex("Phase: (connect/TLS|request upload|response headers|response body); HTTP: (none|[1-5][0-9]{2}); Error: ([A-Za-z]+Exception); Elapsed: [0-9]{1,12} ms")
+            .matchEntire(message.orEmpty())?.groupValues?.get(3)
         val cleanCode = code.orEmpty().trim().uppercase(Locale.ROOT)
+        if (http != null && cleanCode in setOf("GENERATION_FAILURE", "MODEL_CAPABILITY_MISMATCH")) return when (http) {
+            "401", "403" -> language(
+                "Server-Authentifizierung fehlgeschlagen (HTTP $http). Bitte Zugangsdaten in Android LLM Service prüfen.",
+                "Server authentication failed (HTTP $http). Check credentials in Android LLM Service.")
+            else -> language(
+                "Server hat die Anfrage abgelehnt (HTTP $http). Bitte Serverkonfiguration in Android LLM Service prüfen.",
+                "Server rejected the request (HTTP $http). Check the server configuration in Android LLM Service.")
+        }
         return when (cleanCode) {
             "UNKNOWN_PROVIDER", "PROVIDER_ACCESS_DENIED", "PERMISSION_DENIED", "ACCESS_DENIED" -> selectionError("PROVIDER_ACCESS_DENIED")
             "TIMEOUT", "INFERENCE_TIMEOUT", "REQUEST_TIMEOUT" -> language(
                 "Zeitüberschreitung bei der Inferenz. Bitte Verbindung und Android LLM Service prüfen und erneut versuchen.",
                 "Inference timed out. Check your connection and Android LLM Service and try again.")
-            "NETWORK_FAILURE" -> language("Server nicht erreichbar. Bitte Verbindung und Android LLM Service prüfen.", "Server unavailable. Check your connection and Android LLM Service.")
+            "NETWORK_FAILURE" -> when (network) {
+                "SSLHandshakeException", "SSLPeerUnverifiedException", "SSLException" -> language(
+                    "TLS-Verbindung fehlgeschlagen. Bitte Zertifikat und Vertrauen in Android LLM Service prüfen.",
+                    "TLS connection failed. Check the certificate and trust settings in Android LLM Service.")
+                "SocketTimeoutException" -> language(
+                    "Zeitüberschreitung beim Serverzugriff. Bitte Verbindung und Android LLM Service prüfen.",
+                    "Server request timed out. Check your connection and Android LLM Service.")
+                else -> language("Server nicht erreichbar. Bitte Verbindung und Android LLM Service prüfen.", "Server unavailable. Check your connection and Android LLM Service.")
+            }
             "UNKNOWN_MODEL" -> language(
                 "Das ausgewählte Modell ist nicht verfügbar. Bitte in den Einstellungen ein Modell auswählen.",
                 "The selected model is unavailable. Choose a model in Settings."
@@ -499,21 +580,33 @@ internal object LocalBookInference {
                 "Das ausgewählte Modell ist nicht bereit. Bitte Android LLM Service prüfen und erneut versuchen.",
                 "The selected model is not ready. Check Android LLM Service and try again."
             )
-            "MODEL_CAPABILITY_MISMATCH", "GENERATION_FAILURE" -> if (kind == RequestKind.IMAGE) language(
-                "Bildanalyse fehlgeschlagen. Bitte ein bildfähiges Modell wählen oder Android LLM Service prüfen.",
-                "Image analysis failed. Choose an image-capable model or check Android LLM Service."
-            ) else language(
+            "MODEL_CAPABILITY_MISMATCH" -> if (kind == RequestKind.IMAGE) selectionError("IMAGE_UNSUPPORTED") else language(
                 "Textinferenz fehlgeschlagen. Bitte Android LLM Service prüfen.",
                 "Text inference failed. Check Android LLM Service."
             )
+            "GENERATION_FAILURE" -> when {
+                message == "The model kept thinking without an answer." -> language(
+                    "Das Modell hat ohne Antwort weitergedacht. Bitte Thinking für dieses Profil in Android LLM Service ausschalten und erneut versuchen.",
+                    "The model kept thinking without an answer. Turn off thinking for this profile in Android LLM Service and retry.")
+                message == "LAN provider sent an unreadable stream." -> language(
+                    "Server hat einen unlesbaren Antwortstrom geliefert. Bitte Android LLM Service und Server prüfen.",
+                    "The server returned an unreadable response stream. Check Android LLM Service and the server.")
+                else -> language(
+                    "Generierung fehlgeschlagen. Bitte Android LLM Service und das ausgewählte Modell prüfen und erneut versuchen.",
+                    "Generation failed. Check Android LLM Service and the selected model and try again.")
+            }
+            "TRANSPORT_AUTH_REQUIRED" -> language(
+                "Server-Authentifizierung fehlgeschlagen. Bitte Zugangsdaten in Android LLM Service prüfen.",
+                "Server authentication failed. Check credentials in Android LLM Service.")
             "NOT_ENOUGH_MEMORY" -> language(
                 "Nicht genügend Speicher. Bitte ein kleineres Modell auswählen.",
                 "Not enough memory. Choose a smaller model."
             )
             "MODEL_NOT_READY" ->
                 "Im Android LLM Service ist kein Modell bereit. Bitte dort zuerst ein Modell auswählen oder importieren."
-            // Service messages may contain URLs, credentials or model input. Never echo them.
-            "INVALID_REQUEST" -> language(
+            "INVALID_REQUEST" -> if (message == "Image exceeds the size limit.") language(
+                "Das Foto überschreitet die Größenbegrenzung des Service. Bitte ein kleineres Foto verwenden.",
+                "The photo exceeds the service size limit. Use a smaller photo.") else language(
                 "Ungültige Anfrage. Bitte Android LLM Service aktualisieren und erneut versuchen.",
                 "Invalid request. Update Android LLM Service and try again.")
             else -> language(
