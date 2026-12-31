@@ -146,6 +146,37 @@ class MainScanLifecycleTest {
         assertEquals("Synthetic", org.json.JSONObject(File(activity.filesDir, "books-cache.json").readText()).getJSONArray("books").getJSONObject(0).getString("title"))
     }
 
+    @Test fun finishingDuplicateMergeDeletesPhotoAndPreventsReviewReplayAfterReload() {
+        val file = capture()
+        callbacks[0].onSuccess("""{"title":"Synthetic","author":"","author_candidates":[],"confidence":1}""", 0, 0, false, "server", "fixture")
+        await { script().contains("__bookIdentityResult") }
+        bridge.enrichBookMetadata("Synthetic", "")
+        await { script().contains("__bookMetadataResult") }
+        val catalog = File(activity.filesDir, "books-cache.json")
+        catalog.writeText("""{"books":[{"title":"Synthetic","author":"","summary":""}]}""")
+        assertTrue(org.json.JSONObject(bridge.addRecognizedBook("Synthetic", "", false)).getBoolean("duplicate"))
+        assertTrue(file.isFile)
+        assertTrue(org.json.JSONObject(bridge.updateBookEntry(0,
+            """{"title":"Synthetic","author":"","summary":"Merged fixture"}""")).getBoolean("ok"))
+
+        // The successful merge handler finishes the scan before requesting the page reload.
+        bridge.cancelBookScan()
+        bridge.reloadLibrary()
+        val afterCompletion = script()
+        assertFalse(file.exists())
+        web.webViewClient.onPageFinished(web, "https://appassets.androidplatform.net/assets/www/mobile.html")
+        assertEquals(afterCompletion, script())
+        assertFalse(script().contains("__bookMetadataResult"))
+        assertFalse(org.json.JSONObject(bridge.addRecognizedBook("Synthetic", "", true)).getBoolean("ok"))
+        val state = Bundle()
+        controller.saveInstanceState(state)
+        assertNull(state.getString("scan_photo"))
+        assertFalse(state.getBoolean("scan_interrupted"))
+        val books = org.json.JSONObject(catalog.readText()).getJSONArray("books")
+        assertEquals(1, books.length())
+        assertEquals("Merged fixture", books.getJSONObject(0).getString("summary"))
+    }
+
     @Test fun serviceDisconnectAndOverallTimeoutAreTerminalAndRetryable() {
         capture()
         val connection = shadowOf(RuntimeEnvironment.getApplication()).boundServiceConnections.single()

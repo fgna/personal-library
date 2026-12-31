@@ -5,13 +5,14 @@ const vm = require('node:vm');
 const path = require('node:path');
 
 // Run the packaged handlers in their real load order against a delayed Binder bridge.
-function harness(lang = 'en') {
+function harness(lang = 'en', catalog = []) {
   const elements = new Map();
   const timers = [];
   class Element {
     constructor() { this.children = []; this.style = {}; this.value = ''; }
     set innerHTML(html) {
       this.html = html;
+      this.checkedRadios = new Map(Array.from(html.matchAll(/<input type="radio" name="([^"]+)" value="([^"]+)" checked/g), match => [match[1], { value: match[2] }]));
       if (/<button[ >]/.test(html)) this.button = new Element();
       for (const match of html.matchAll(/id="([^"]+)"(?: value="([^"]*)")?/g)) {
         const node = new Element();
@@ -21,7 +22,11 @@ function harness(lang = 'en') {
       }
     }
     appendChild(child) { this.children.push(child); if (child.id) elements.set(child.id, child); }
-    querySelector(selector) { return selector === 'button' ? this.button : elements.get(selector.slice(1)); }
+    querySelector(selector) {
+      const radio = selector.match(/^input\[name="([^"]+)"\]:checked$/);
+      if (radio) return this.checkedRadios.get(radio[1]);
+      return selector === 'button' ? this.button : elements.get(selector.slice(1));
+    }
     querySelectorAll() { return []; }
     addEventListener(type, handler) { this[type] = handler; }
     setAttribute() {}
@@ -36,6 +41,7 @@ function harness(lang = 'en') {
     captureBook: () => calls.push('capture'), addRecognizedBook: () => calls.push('save') };
   const window = { AndroidBookSource: native, LIB_CONFIG: { lang }, setTimeout: fn => timers.push(fn) };
   const context = { window, document, console, Uint8Array, TextDecoder,
+    fetch: async () => ({ json: async () => ({ books: catalog }) }),
     atob: s => Buffer.from(s, 'base64').toString('binary'),
     alert: () => assert.fail('scan errors must persist in context'), MutationObserver: class { observe() {} } };
   for (const name of ['android-settings.js', 'android-scan-review-editor.js', 'android-metadata-diagnostics.js']) {
@@ -157,3 +163,49 @@ test('cancelling metadata enrichment resets automatic title retries before anoth
   assert.deepEqual(ui.calls, ['enrich', 'cancel', 'enrich']);
   assert.ok(ui.busy());
 });
+
+for (const callback of ['__bookScanResult', '__bookMetadataResult']) {
+  for (const failFirst of [false, true]) {
+    test(`${callback}: duplicate merge clears the scan before reload${failFirst ? ' after retrying a failed save' : ''}`, async () => {
+      const catalog = [{ title: 'Synthetic', author: 'Test', summary: '' }];
+      const ui = harness('en', catalog);
+      const native = ui.window.AndroidBookSource;
+      let updateFails = failFirst;
+      native.addRecognizedBook = () => {
+        ui.calls.push('duplicate');
+        return JSON.stringify({ ok: false, duplicate: true });
+      };
+      native.updateBookEntry = (index, json) => {
+        ui.calls.push('update');
+        if (updateFails) return JSON.stringify({ ok: false, error: 'Synthetic save failure' });
+        catalog[index] = JSON.parse(json);
+        return JSON.stringify({ ok: true });
+      };
+      native.reloadLibrary = () => ui.calls.push('reload');
+
+      ui.status('recognizing');
+      ui.window[callback](ui.payload({ title: 'Synthetic', author: 'Test', _metadata_sources: ['fixture'], summary: 'Sourced summary', main_idea: 'Fixture idea' }), null, 1, true);
+      ui.elements.get('scan-edit-summary').value = 'Edited summary';
+      await ui.elements.get('scan-edit-add').onclick();
+      assert.ok(ui.elements.get('android-duplicate-field-merge'));
+      assert.deepEqual(ui.calls, ['duplicate']);
+
+      const save = ui.elements.get('dup-merge-save');
+      if (failFirst) {
+        await save.onclick();
+        assert.deepEqual(ui.calls, ['duplicate', 'update']);
+        assert.equal(ui.elements.get('dup-merge-error').style.display, 'block');
+        assert.ok(ui.elements.get('android-book-review'));
+        assert.ok(ui.elements.get('android-duplicate-field-merge'));
+        assert.equal(catalog[0].summary, '');
+        updateFails = false;
+      }
+      await save.onclick();
+      assert.equal(catalog.length, 1);
+      assert.equal(catalog[0].summary, 'Edited summary');
+      assert.deepEqual(ui.calls, ['duplicate', ...(failFirst ? ['update'] : []), 'update', 'cancel', 'reload']);
+      assert.equal(ui.elements.get('android-book-review'), undefined);
+      assert.equal(ui.elements.get('android-duplicate-field-merge'), undefined);
+    });
+  }
+}

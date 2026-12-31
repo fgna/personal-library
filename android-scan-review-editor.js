@@ -340,6 +340,7 @@
             edited,
             async () => {
               close();
+              window.__cancelBookScan();
               native.reloadLibrary();
             },
             async () => {
